@@ -15,19 +15,34 @@ resources:
   - ../../base
 
 images:
-  # Pulled from GHCR by the nodes. Pin to a git SHA rather than a moving tag so
-  # a rollback is a one-word edit and `kubectl describe` says what is actually
-  # running — ./fc.sh k8s-push sets this.
+  # Pulled from GHCR by the nodes, which have nothing pre-loaded — unlike kind,
+  # where ./fc.sh k8s-load side-loads the images and the tag only has to be
+  # locally unique.
+  #
+  # IMAGE_TAG is a placeholder, invalid on purpose, exactly like EDGE1_ADDR and
+  # NODE_CIDR in site.yaml. fleetctl.py substitutes it in render_overlay() and
+  # refuses to apply an overlay where it has gone missing, so a stale tag cannot
+  # be baked into this file by hand. It defaults to sha-$(git rev-parse HEAD),
+  # which is the tag CI publishes for the commit you are deploying
+  # (type=sha,format=long); override with `fleetctl.py up --image-tag <tag>`.
+  #
+  # It was previously `dev`, which nothing in this repository has ever
+  # published: CI emits type=sha,format=long, type=ref,event=tag and latest, and
+  # `dev` exists only in the local Docker daemon. On FABRIC that meant all five
+  # workloads ImagePullBackOff on a manifest-unknown tag.
+  #
+  # First deploy from a fork: the five GHCR packages are PRIVATE by default and
+  # the nodes pull anonymously. See "First deploy" in deploy/fabric/README.md.
   - name: ghcr.io/ryanfio15/fleetcontroller/ingest-api
-    newTag: dev
+    newTag: IMAGE_TAG
   - name: ghcr.io/ryanfio15/fleetcontroller/stream-processor
-    newTag: dev
+    newTag: IMAGE_TAG
   - name: ghcr.io/ryanfio15/fleetcontroller/vehicle-sim
-    newTag: dev
+    newTag: IMAGE_TAG
   - name: ghcr.io/ryanfio15/fleetcontroller/fleet-api
-    newTag: dev
+    newTag: IMAGE_TAG
   - name: ghcr.io/ryanfio15/fleetcontroller/web-ui
-    newTag: dev
+    newTag: IMAGE_TAG
 
 patches:
   # No user input needed — the tier labels come from the RKE2 bootstrap.

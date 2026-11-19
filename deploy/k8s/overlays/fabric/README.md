@@ -82,9 +82,38 @@ cluster whose server certificate does not cover the address its devices dial.
 The read-only commands (`k8s-status`, `k8s-verify`, `k8s-psql`, `k8s-logs`,
 `k8s-scale`) work fine against FABRIC with `KUBECONFIG` set.
 
-Images come from GHCR rather than being side-loaded. If the FABRIC VMs turn out
-to have no usable outbound internet, the fallback is `docker save` → `scp`
-through the bastion → `rke2 ctr images import` on each node.
+### Images
+
+Images come from GHCR rather than being side-loaded: `kind load docker-image`
+has no FABRIC equivalent, so the nodes pull, and the images have to be in the
+registry before `up --only app` runs.
+
+Push them with `./fc.sh k8s-push`, which builds all five and pushes them as
+`sha-<full-sha>` — the same tag `docker/metadata-action` emits for
+`type=sha,format=long`, so a local push and a CI push of the same commit land on
+the same name. `kustomization.yaml` carries an `IMAGE_TAG` placeholder that
+`fleetctl.py` substitutes with `sha-$(git rev-parse HEAD)`, exactly as it does
+`EDGE1_ADDR`; override with `up --image-tag <tag>`.
+
+**First deploy: make the five packages public.** A brand-new GHCR package is
+**private by default**, and the FABRIC nodes pull anonymously — there are no
+`imagePullSecrets` in these manifests. Until you change the visibility, all five
+workloads sit `ImagePullBackOff` and `kubectl describe pod` reports a 401
+authorization failure against `ghcr.io`, which reads like a mistyped tag rather
+than a permissions setting. For each of `ingest-api`, `stream-processor`,
+`vehicle-sim`, `fleet-api` and `web-ui`: **Packages → the package → Package
+settings → Danger Zone → Change visibility → Public.** `./fc.sh k8s-push`
+prints the five direct links. Confirm with
+`docker manifest inspect ghcr.io/<you>/fleetcontroller/ingest-api:<tag>` from a
+logged-out shell.
+
+A fork also has to point the manifests at its own org: the `ghcr.io/ryanfio15`
+path is hardcoded in all five base manifests and both overlays' `images:`
+blocks, and `fc.sh`'s `IMAGE_PREFIX` does not reach them.
+
+If the FABRIC VMs turn out to have no usable outbound internet — a separate
+problem from the one above, and much rarer — the fallback is `docker save` →
+`scp` through the bastion → `rke2 ctr images import` on each node.
 
 `fleetctl.py` also applies `ingress-nginx-nodeport.yaml`, which reconfigures the
 ingress-nginx RKE2 already ships from hostPorts 80/443 to NodePort 30080. That

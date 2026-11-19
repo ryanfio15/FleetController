@@ -89,6 +89,51 @@ change what OpenSSH sees — it reads the ACL — so if `tunnel` reports
 **Tokens expire.** A 401 or 403 from `check` means download a new one; it does
 not mean anything is misconfigured.
 
+## First deploy: publish the images
+
+**Do this before the first `up`.** Unlike kind, FABRIC VMs cannot be
+side-loaded — they pull from GHCR, so the images have to exist there first:
+
+```bash
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+./fc.sh k8s-push          # builds all five, pushes them as sha-<full-sha>
+```
+
+The token needs `write:packages`. `fleetctl.py` defaults the overlay's tag to
+`sha-$(git rev-parse HEAD)`, which is what CI publishes for the same commit
+(`type=sha,format=long`), so a pushed commit and a CI-built commit are the same
+image. Override with `up --image-tag <tag>`.
+
+**Then make the five packages public — this is the one step with no error
+message.** A newly created GHCR package is **private by default**, and the
+FABRIC nodes pull anonymously; these manifests carry no `imagePullSecrets`. A
+private package leaves all five workloads `ImagePullBackOff` and
+`kubectl describe pod` shows a **401 authorization failure against `ghcr.io`**
+— which reads like a mistyped tag or a missing image, not a visibility setting,
+and sends you looking at the overlay instead of at GitHub.
+
+For each of `ingest-api`, `stream-processor`, `vehicle-sim`, `fleet-api`,
+`web-ui`:
+
+> **Packages → the package → Package settings → Danger Zone → Change
+> visibility → Public**
+
+`./fc.sh k8s-push` prints the five direct links when it finishes. Check it took
+from a shell with no credentials:
+
+```bash
+docker logout ghcr.io
+docker manifest inspect ghcr.io/<you>/fleetcontroller/ingest-api:<tag>
+```
+
+A fork must also repoint the registry path: `ghcr.io/ryanfio15` is hardcoded in
+all five base manifests and both overlays' `images:` blocks, and `fc.sh`'s
+`IMAGE_PREFIX` does not reach them.
+
+If you skip all of this, `up` no longer lies about it — the rollout check added
+to the `app` stage fails with the pod list and names this as the likely cause
+rather than printing `==> done` over a cluster where nothing runs.
+
 ## What `up` does
 
 | Stage | What happens |
@@ -97,7 +142,7 @@ not mean anything is misconfigured.
 | `rke2` | server on cp-1, agents on the other four, each with its `tier=` node label and `tls-san` covering the tunnel |
 | `kubeconfig` | fetches cp-1's kubeconfig to `deploy/fabric/kubeconfig` (gitignored) |
 | `deps` | cert-manager, cert-manager-csi-driver, KEDA — via `./fc.sh k8s-deps`, so versions are pinned in one place |
-| `app` | generates the `fleet-db` secret, renders the fabric overlay, applies it |
+| `app` | generates the `fleet-db` secret, renders the fabric overlay, applies it, then asserts the `nginx` IngressClass exists and waits for every Deployment and StatefulSet to roll out — a pod that is not `Running` fails the stage with the pod list |
 
 Run one stage at a time with `--only`:
 
@@ -155,10 +200,14 @@ export KUBECONFIG=deploy/fabric/kubeconfig
 
 Grafana: `http://localhost:30080/grafana/d/fc-fleet-overview`
 
-Leases are short relative to a 14-week project:
+Leases are short relative to a 14-week project. `up` requests 14 days
+explicitly — **FABRIC's own default is 24 hours**, so a slice created without
+asking is reclaimed, VMs and cluster together, the next morning. Change the
+length with `--lease-days`:
 
 ```bash
-python deploy/fabric/fleetctl.py renew --days 14
+python deploy/fabric/fleetctl.py up --lease-days 7
+python deploy/fabric/fleetctl.py renew --days 14   # defaults to --lease-days
 python deploy/fabric/fleetctl.py destroy          # confirms first
 ```
 
