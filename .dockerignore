@@ -4,7 +4,9 @@
 # image needs and which are large.
 #
 # The Dockerfiles only ever COPY libs/fc_common and services/<name>/, so
-# nothing below is reachable from a build.
+# nothing in the first group below is reachable from a build. That is a fact
+# about today's COPY lines, not a property of this file -- which is why the
+# second group exists.
 .git/
 .github/
 midpointpres/
@@ -21,3 +23,27 @@ deploy/fabric/kubeconfig*
 docs/
 *.pdf
 .env
+
+# --- excluded for secrecy, not size ---------------------------------------
+# Everything above is about how much gets uploaded to the daemon. This group is
+# different: all five build contexts are the repository root, so without these
+# lines the local CA private key, every per-vehicle key and the kustomize secret
+# inputs are sent to the daemon on every `./fc.sh up --build` and `k8s-build`.
+#
+# Nothing is baked into a layer today -- the five Dockerfiles COPY only
+# libs/fc_common, the service's requirements.txt, the service's app, and
+# web-ui's nginx.conf/public; there is no `COPY . .` anywhere. But that is COPY
+# discipline, and one future broad COPY, or one `docker build --progress=plain`
+# in a shared CI log, turns a 50-key directory into a published layer. Mirrors
+# .gitignore, which excludes the same material for the same reason.
+tools/certs/out/
+deploy/k8s/overlays/*/secret.env
+# `**/` because Docker's matcher anchors a bare `*.key` at the context root, so
+# without it these five would only cover material sitting in the repository
+# root. The two explicit paths above do the real work today; these are the
+# belt-and-braces group, and they should actually reach depth.
+**/*.key
+**/*.pem
+**/*.crt
+**/*.csr
+**/*.srl
