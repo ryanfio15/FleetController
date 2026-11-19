@@ -28,7 +28,11 @@
   <nav id="nav">
     <a href="#/fleet" data-view="fleet">Fleet</a>
     <a href="#/alerts" data-view="alerts">Alerts <span id="nav-alert-count" class="pill hidden">0</span></a>
-    <a href="/grafana/d/fc-fleet-overview" target="_blank" rel="noopener">Grafana &#8599;</a>
+    <!-- data-grafana, and hidden for `owner` by syncGrafanaNav(): this opens
+         the same unscoped fleet dashboard the detail view used to frame, so
+         leaving it visible would reintroduce the disclosure in a new tab. -->
+    <a href="/grafana/d/fc-fleet-overview" target="_blank" rel="noopener"
+       data-grafana>Grafana &#8599;</a>
   </nav>
 
   <div class="who">

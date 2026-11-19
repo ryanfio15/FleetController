@@ -242,6 +242,59 @@ const CHARTS = [
   { metric: 'rpm', title: 'Engine speed', unit: 'rpm', color: '#e8b046' },
 ];
 
+/* The embedded Grafana panel — for whole-fleet roles only.
+ *
+ * `fc-fleet-overview` is a *fleet* dashboard, and Grafana knows nothing about
+ * this app's authorisation rule: its datasource connects as the owning database
+ * role, several panels have no owner predicate at all, and the `vehicle`
+ * template variable is `SELECT vehicle_id FROM vehicles` with no filter. Framed
+ * into a per-owner vehicle page that meant an `owner` saw, in one viewport, a
+ * table of every other owner's open alerts and a picker enumerating every
+ * vehicle ID in the database — while the API beside it answered 404 for those
+ * same cars, which is the §6.6 existence-disclosure rule that `renderError`
+ * explains on this very page.
+ *
+ * So the gate is the role, not the dashboard: `admin` and `operator` already
+ * see the whole fleet through the API, so the frame tells them nothing new,
+ * and `owner` is the only role the frame could over-share with. Scoping the
+ * dashboard itself (an owner predicate on the panels, a filtered `vehicle`
+ * variable, a read-only non-owning datasource role, anonymous Viewer instead of
+ * anonymous Admin) is the server-side half and lives in deploy/grafana — this
+ * conditional is what stops the leak from the browser's side regardless of how
+ * that half lands. Note it is *not* a security boundary on its own: a determined
+ * owner can open /grafana directly. It stops the default-on, every-page-load
+ * disclosure; the dashboard and datasource fixes stop the rest.
+ */
+function grafanaSection(vehicleId) {
+  if (state.role === 'owner') {
+    return `
+        <div class="section">
+          <h2>Grafana</h2>
+          <div class="panel"><div class="empty">The fleet dashboard is not
+            scoped to a single owner, so it is not shown for this role. The
+            gauges, charts, trips and alerts above are owner-scoped by the API.
+          </div></div>
+        </div>`;
+  }
+  return `
+        <div class="section">
+          <h2>Grafana</h2>
+          <!-- Embedded rather than reimplemented (§6.7). Needs
+               GF_SECURITY_ALLOW_EMBEDDING, which grafana.yaml already sets;
+               without it this frame renders Grafana's refusal page. -->
+          <iframe class="grafana" title="Grafana fleet overview"
+            src="/grafana/d/fc-fleet-overview?kiosk&theme=dark&from=now-1h&to=now&var-vehicle=${encodeURIComponent(vehicleId)}"></iframe>
+        </div>`;
+}
+
+/* The header's "Grafana ↗" link opens the same unscoped dashboard in a new tab,
+ * so it is the same disclosure as the iframe by another route and is hidden for
+ * the same role. */
+function syncGrafanaNav() {
+  const link = document.querySelector('#nav a[data-grafana]');
+  if (link) link.classList.toggle('hidden', state.role === 'owner');
+}
+
 async function viewVehicle(root, vehicleId) {
   const metrics = CHARTS.map((c) => `metric=${encodeURIComponent(c.metric)}`).join('&');
 
@@ -322,14 +375,7 @@ async function viewVehicle(root, vehicleId) {
             '<div class="empty">No alerts for this vehicle.</div>'}</div>
         </div>
 
-        <div class="section">
-          <h2>Grafana</h2>
-          <!-- Embedded rather than reimplemented (§6.7). Needs
-               GF_SECURITY_ALLOW_EMBEDDING, which grafana.yaml already sets;
-               without it this frame renders Grafana's refusal page. -->
-          <iframe class="grafana" title="Grafana fleet overview"
-            src="/grafana/d/fc-fleet-overview?kiosk&theme=dark&from=now-1h&to=now&var-vehicle=${encodeURIComponent(vehicleId)}"></iframe>
-        </div>`;
+        ${grafanaSection(vehicleId)}`;
       wireAck(root, draw);
     } catch (error) {
       liveness(false, 'api error');
@@ -445,6 +491,7 @@ async function route() {
   document.querySelectorAll('#nav a[data-view]').forEach((a) => {
     a.classList.toggle('active', a.dataset.view === (view || 'fleet'));
   });
+  syncGrafanaNav();
 
   root.innerHTML = '<div class="empty">Loading…</div>';
   if (view === 'vehicle' && arg) await viewVehicle(root, decodeURIComponent(arg));
