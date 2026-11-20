@@ -17,6 +17,59 @@ admin:
   address:
     socket_address: { address: 127.0.0.1, port_value: 9901 }
 
+# Without this Envoy warns at startup that there is no limit on active
+# downstream connections (server.cc:948, naming this exact monitor), and the
+# warning matters more here than it looks: the Buffer filter below holds up to
+# 1 MiB per in-flight request *before* the router, so the cluster circuit
+# breaker — which counts requests travelling to the cluster — does not bound
+# that memory at all. Adding the body cap without this would have moved the OOM
+# target from the 256Mi app container to the 192Mi TLS terminator, which also
+# serves the metrics listener.
+#
+# 64 is derived, not guessed:
+#
+#   limits.memory (deploy/k8s/base/ingest.yaml)          192 MiB
+#   measured idle RSS of this config, v1.32               -50 MiB
+#     (49792-51456 kB at --concurrency 1/2/4: flat,
+#      so worker count is not the driver)
+#   headroom reserved, 25% of the limit                   -48 MiB
+#   = budget for request buffering                         94 MiB
+#   / ~1.1 MiB per connection                            /  1.1
+#   = 85 connections, the ceiling
+#
+# One memory model, not two. The per-connection figure is ~1.1 MiB rather than
+# 1 + 1: the Buffer filter accumulates *into* the decoder buffer whose high
+# watermark is `per_connection_buffer_limit_bytes`, so the filter's 1 MiB cap
+# and the listener's 1 MiB limit are the same megabyte seen from two places,
+# not two megabytes in series. The 0.1 is TLS session state and the connection
+# and stream objects.
+#
+# The floor is the circuit breaker: the cap must stay ABOVE
+# max_requests (24) + max_pending_requests (32) = 56, or this becomes the first
+# valve and Envoy's clean 503 + `response_flags: UO` path never engages — the
+# same inverted-ordering defect as the uvicorn gate, one layer out.
+#
+# 64 sits mid-window in 57..85: 64 x 1.1 + 50 = 120 MiB, 63% of the limit,
+# with 72 MiB still free. Verified behaviourally — offered 80 connections,
+# exactly 64 stayed open.
+#
+# Legitimate traffic is deliberately kept well clear of this number by the
+# 60s idle_timeout on the telemetry HCM below. Without it, keep-alive
+# connections live for Envoy's 1-hour default, so the *fleet size* sets the
+# floor: 50 vehicles on a single pod (the PodDisruptionBudget minAvailable:1
+# case) plus the scrape is ~52, leaving only ~12 slots and making the cap bind
+# at roughly 61 vehicles. With the idle timeout the resident count tracks
+# active senders instead of enrolled ones, so this stays a safety limit rather
+# than becoming a capacity limit. It is process-global rather than
+# per-listener, so a telemetry flood can still crowd out the metrics scrape —
+# another reason not to size it tight.
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 64
+
 static_resources:
   listeners:
     # ------------------------------------------------------------- telemetry --
@@ -26,12 +79,112 @@ static_resources:
     - name: telemetry
       address:
         socket_address: { address: 0.0.0.0, port_value: 8443 }
+
+      # Stated rather than inherited. This is already Envoy's implementation
+      # default, so it changes no behaviour today — it pins the number the
+      # Buffer filter's 1 MiB cap is sized against, so a future Envoy changing
+      # its default cannot quietly widen how much one connection may hold in
+      # kernel-adjacent buffers before the filter ever sees it.
+      per_connection_buffer_limit_bytes: 1048576
+
+      # One line per downstream connection, written when the connection
+      # closes. This is the half of the audit trail the HCM log below cannot
+      # produce: a client whose certificate fails verification never becomes an
+      # HTTP request, so a rejected handshake was previously recorded nowhere
+      # at all — "did anyone fail a handshake" had no answer, which is exactly
+      # what the §8.1 negative tests need evidence for.
+      access_log:
+        - name: envoy.access_loggers.stdout
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+            log_format:
+              json_format:
+                # Field names mirror fc_common/logging.py so one grep spans
+                # Envoy and the application (§9).
+                ts: "%START_TIME(%Y-%m-%dT%H:%M:%S.%3fZ)%"
+                level: INFO
+                service: envoy
+                msg: downstream_connection
+                peer: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                # Empty when the handshake failed, which is itself the signal.
+                cert_subject: "%DOWNSTREAM_PEER_SUBJECT%"
+                cert_fp: "%DOWNSTREAM_PEER_FINGERPRINT_256%"
+                # The reason a handshake was rejected: unknown CA, expired
+                # cert, no certificate presented.
+                tls_failure: "%DOWNSTREAM_TRANSPORT_FAILURE_REASON%"
+                bytes_received: "%BYTES_RECEIVED%"
+                duration_ms: "%DURATION%"
       filter_chains:
         - filters:
             - name: envoy.filters.network.http_connection_manager
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: telemetry
+
+                # Envoy's defaults for both of these are "no limit", so a
+                # client with a valid certificate could hold a stream open
+                # indefinitely dribbling headers or body — slowloris against
+                # the only write path, which has two replicas.
+                #
+                # These bound *receiving the request*, not the upstream call:
+                # request_timeout is disarmed once the last byte has been
+                # handed to the router, so it does not conflict with the 30s
+                # route timeout below, which starts where this one stops.
+                # 10s is enormous for a ~36 KB batch on any working link and
+                # matches the sim's own client timeout, so a request this
+                # listener gives up on is one the device has abandoned too.
+                request_timeout: 10s
+                request_headers_timeout: 5s
+
+                # Envoy's default is 60 KiB, so this is a real tightening
+                # rather than a restatement. The only header this path needs
+                # is Envoy's own x-forwarded-client-cert, which carries one
+                # DN and one fingerprint; 16 KiB has room for a full chain.
+                max_request_headers_kb: 16
+
+                # Envoy holds an idle keep-alive connection for an hour by
+                # default, which makes the downstream connection cap above a
+                # function of *fleet size* rather than of load: every enrolled
+                # device would hold a slot permanently, so 50 vehicles on one
+                # replica leaves ~12 slots and the cap binds at ~61 vehicles.
+                # At 60s the resident connection count tracks devices that are
+                # actively sending, not devices that exist. The sim posts every
+                # 2s so a healthy device never hits this, and one that does
+                # simply reconnects — httpx opens a new connection
+                # transparently, and the TLS handshake cost is paid once per
+                # minute at worst. That is what keeps the connection cap a
+                # safety limit instead of a capacity limit.
+                common_http_protocol_options:
+                  idle_timeout: 60s
+
+                # The write boundary's audit trail. This is the only
+                # authentication point in the system, and a successful ingest
+                # previously produced no line anywhere that named the device:
+                # there was no answer to "which vehicle sent what, and when".
+                # cert_subject is what makes this authoritative rather than
+                # advisory — it comes from the verified peer certificate, not
+                # from the body, so it cannot be a device's claim about itself.
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          ts: "%START_TIME(%Y-%m-%dT%H:%M:%S.%3fZ)%"
+                          level: INFO
+                          service: envoy
+                          msg: telemetry_request
+                          method: "%REQ(:METHOD)%"
+                          path: "%REQ(:PATH)%"
+                          status: "%RESPONSE_CODE%"
+                          # UO = upstream overflow, i.e. the circuit breaker
+                          # below tripped. DPE/DC distinguish a protocol error
+                          # from a client that went away mid-request.
+                          response_flags: "%RESPONSE_FLAGS%"
+                          bytes_received: "%BYTES_RECEIVED%"
+                          duration_ms: "%DURATION%"
+                          cert_subject: "%DOWNSTREAM_PEER_SUBJECT%"
+                          cert_fp: "%DOWNSTREAM_PEER_FINGERPRINT_256%"
 
                 # The two settings the whole device-identity model rests on.
                 # SANITIZE_SET discards any x-forwarded-client-cert a client sent
@@ -64,6 +217,17 @@ static_resources:
                             # 503 + Retry-After rather than as an Envoy 504.
                             timeout: 30s
                 http_filters:
+                  # Stop an oversized body at the proxy instead of letting the
+                  # app read it into a 256Mi container. 1 MiB is NATS' own
+                  # max_payload default, so a larger body could never be
+                  # published; a full 500-reading batch is ~36 KB, so this is
+                  # 25x headroom. The app enforces the same number itself —
+                  # Compose has no Envoy in front of it yet, and a cap that
+                  # exists in only one of the two environments is not a cap.
+                  - name: envoy.filters.http.buffer
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+                      max_request_bytes: 1048576
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -135,6 +299,66 @@ static_resources:
     - name: ingest_api
       type: STATIC
       connect_timeout: 2s
+
+      # B-110. Envoy's defaults here are 1024 pending and 1024 active
+      # requests, which lets ~1024 requests queue into one single-process
+      # uvicorn whose JetStream publish awaits up to 5 s. Against §9's
+      # p99 < 100 ms SLO the worst case is then 5 s by construction, and
+      # because the sim's client timeout is 10 s, some of those requests are
+      # answered to a socket the device has already abandoned — so the device
+      # retries and the retry joins the same queue. The route timeout of 30s
+      # is deliberately above the client's 10 s so a slow publish surfaces as
+      # the app's 503 rather than an Envoy 504, but with no concurrency cap it
+      # is the *queue*, not the timeout, that sets latency.
+      #
+      # On overflow Envoy returns 503 immediately, which the sim already
+      # treats as retryable with Retry-After and jittered backoff, so the
+      # device side needs no change. Deliberately no retry_policy: retrying
+      # here would amplify precisely the overload it is reacting to.
+      #
+      # ---------------------------------------------------------------------
+      # INVARIANT, and the two numbers live in different files:
+      #
+      #     max_connections (== max_requests) < INGEST_LIMIT_CONCURRENCY - 2
+      #                                   24  < 32 - 2
+      #
+      # `--limit-concurrency` in services/ingest-api/Dockerfile does NOT gate
+      # in-flight requests, which is what its name suggests — it gates **open
+      # connections** (uvicorn httptools_impl.py:264 trips on
+      # `len(self.connections) >= limit`), and over the limit uvicorn answers a
+      # bare protocol-level 503 to *every* new request on that server. The
+      # readiness and liveness probes are `exec` + loopback
+      # (deploy/k8s/base/ingest.yaml), so they share that same budget: ~15 s of
+      # saturation fails readiness, which empties the NodePort's endpoint list
+      # and gets the device a **TCP reset** instead of a 503 — exactly the
+      # symptom A-008 was fixed to remove, reached by flood instead of by a
+      # NATS outage.
+      #
+      # So the proxy must exhaust *its* budget first. At 24 admitted, at least
+      # 8 of uvicorn's 32 connection slots stay permanently free for the two
+      # probes and the /metrics scrape. Envoy then sheds with a clean 503 and
+      # `response_flags: UO` in the access log above, which is diagnosable;
+      # uvicorn's blunt 503 is not. Raising INGEST_LIMIT_CONCURRENCY instead
+      # would be the wrong fix: at 64 the worst-case body residency is ~64 MiB
+      # (~192 MiB counting Starlette's chunk list and the parsed document)
+      # against a 256Mi limit, which is the OOM A-003 exists to prevent.
+      #
+      # If either number moves, re-check the other.
+      # ---------------------------------------------------------------------
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            # The upstream is HTTP/1.1 (no http2_protocol_options), so Envoy's
+            # pool uses one connection per in-flight request and this is the
+            # real admitted-concurrency cap. max_requests is the h2 knob, kept
+            # at the same value so the two cannot drift into disagreement.
+            max_connections: 24
+            max_requests: 24
+            # The queue in front of those 24. Left at B2's number; B2's own
+            # follow-up recommends 8, which would hold worst-case queue delay
+            # under ~2 s instead of 32/24 x 5 s = ~6.7 s. Not changed here
+            # because the queue depth is B2's trade-off to make, not mine.
+            max_pending_requests: 32
       load_assignment:
         cluster_name: ingest_api
         endpoints:
