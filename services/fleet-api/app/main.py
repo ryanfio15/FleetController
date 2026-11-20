@@ -17,7 +17,6 @@ signs certificates, which needs the cert-manager CA seam and belongs with the
 Keycloak work rather than ahead of it.
 """
 
-import math
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
@@ -25,8 +24,9 @@ from decimal import Decimal
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from psycopg import OperationalError
 from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from app import queries
 from app.identity import Caller, from_headers
@@ -39,8 +39,17 @@ log = setup("fleet-api")
 REQUESTS = Counter(
     "fleet_api_requests_total", "API requests", ["route", "status"]
 )
+# The label is `statement`, not `route`, because that is what it holds and the
+# two are genuinely different vocabularies: REQUESTS is labelled with the route
+# template, which is what an HTTP dashboard is about, while this is labelled
+# with the statement `_fetch` ran — and one route can run two of them (`series`
+# confirms the vehicle on the empty path, `ack` falls back to ACK_LOOKUP). It
+# was called `route` while meaning statement, which would have made the first
+# dashboard built on it quietly wrong. Renamed rather than re-documented
+# because nothing consumes this metric yet: no dashboard, no alert rule, no
+# recording rule anywhere in the repo.
 QUERY_SECONDS = Histogram(
-    "fleet_api_query_duration_seconds", "Database time per route", ["route"]
+    "fleet_api_query_duration_seconds", "Database time per statement", ["statement"]
 )
 
 _pool: AsyncConnectionPool | None = None
@@ -53,13 +62,31 @@ async def lifespan(_: FastAPI):
         settings.db_dsn,
         min_size=settings.db_pool_min,
         max_size=settings.db_pool_max,
+        # Bound on *acquiring* a connection, not on using one. The default is
+        # 30 s, which is long enough that an exhausted pool looks like a hung
+        # service; five seconds makes it a 503 (see _Unavailable) while the
+        # caller is still watching.
+        timeout=settings.db_pool_timeout_s,
+        # statement_timeout as a libpq connection option rather than a `SET
+        # LOCAL` in _fetch: it applies to every statement on every connection
+        # without costing a round trip per query, and it survives any statement
+        # added later. Without it, one `?hours=24` scan holds a pool slot for as
+        # long as the database is willing to work on it.
+        kwargs={"options": f"-c statement_timeout={settings.statement_timeout_ms}"},
         # Same as the processor: constructing a pool that connects eagerly
         # makes the service's start-up depend on the database being up at that
         # instant, which under Kubernetes it frequently is not.
         open=False,
     )
-    await _pool.open(wait=True, timeout=60)
-    log.info("database ready")
+    # wait=False, because `wait=True, timeout=60` reinstates exactly the
+    # start-up dependency the comment above rejects: a TimescaleDB restart or a
+    # PVC reattach longer than a minute would make lifespan raise, uvicorn
+    # exit, and both replicas CrashLoopBackOff with exponential backoff — so
+    # the API would stay down well after the database came back. /readyz exists
+    # to express "up but not yet able to serve" and is already the
+    # readinessProbe, so readiness gates traffic instead.
+    await _pool.open(wait=False)
+    log.info("database pool open (connections are established lazily)")
     try:
         yield
     finally:
@@ -70,12 +97,93 @@ app = FastAPI(title="FleetController fleet-api", version="0.1.0", lifespan=lifes
 
 
 # --------------------------------------------------------------------------- #
+# Observability
+#
+# One middleware counts every response, including the ones no route body ever
+# returns. Incrementing REQUESTS inside the handlers instead meant the metric
+# covered the success and expected-error paths and *nothing else*, so a 500 was
+# missing from it entirely — and with `--no-access-log` there was no request
+# log either. A Pipeline Health panel built on this metric drew a flat healthy
+# line while every request failed.
+# --------------------------------------------------------------------------- #
+
+
+def _route_label(request: Request) -> str:
+    """A bounded, server-defined name for the route that handled this request.
+
+    Prefers the matched route's template (`/api/v1/vehicles/{vehicle_id}`), and
+    falls back to the endpoint function's name. Both are populated by the router
+    into the *same* scope dict this middleware holds, before the endpoint runs
+    and therefore before the response starts — which is what makes them readable
+    after `call_next` returns.
+
+    Two sources rather than one because which keys the router puts in the child
+    scope has changed across Starlette versions, and getting it wrong fails
+    silently in the worst possible way: every series would collapse into the
+    fallback and the counter would look fine while telling you nothing. This
+    service's dependencies are pinned but not hash-locked, so "it works on the
+    version I checked" is not the same as "it works".
+
+    The last resort is the *constant* "unmatched", never `request.url.path`: a
+    404 for an arbitrary path must not mint a new label value, or any scanner
+    pointed at this service turns the counter into an unbounded-cardinality
+    series and takes Prometheus with it.
+    """
+    path = getattr(request.scope.get("route"), "path", None)
+    if path:
+        return path
+    name = getattr(request.scope.get("endpoint"), "__name__", None)
+    if name:
+        return name
+    return "unmatched"
+
+
+@app.middleware("http")
+async def _count_requests(request: Request, call_next):
+    try:
+        response = await call_next(request)
+    except Exception:
+        # Starlette's handler for a bare Exception lives in ServerErrorMiddleware,
+        # *outside* this one, so an unhandled error passes through here on its
+        # way out. Count it, then re-raise so that handler still shapes the body.
+        REQUESTS.labels(route=_route_label(request), status="500").inc()
+        raise
+    REQUESTS.labels(
+        route=_route_label(request), status=str(response.status_code)
+    ).inc()
+    return response
+
+
+@app.exception_handler(Exception)
+async def _unhandled(request: Request, exc: Exception) -> Response:
+    """Last resort. The 500 is already counted by the middleware above."""
+    log.error(
+        "unhandled error",
+        extra={
+            "route": _route_label(request),
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        },
+    )
+    return JSONResponse({"detail": "internal error"}, status_code=500)
+
+
+# --------------------------------------------------------------------------- #
 # Identity
 # --------------------------------------------------------------------------- #
 
 
 class _Unauthorized(Exception):
     pass
+
+
+class _Unavailable(Exception):
+    """The database could not be reached, or took too long.
+
+    Distinct from a 500 because it is the caller's cue to retry rather than a
+    bug: an exhausted pool (PoolTimeout) and a statement cancelled by
+    statement_timeout (QueryCanceled, an OperationalError) are both transient
+    and both used to surface as an uncounted 500 after a 30-second wait.
+    """
 
 
 async def caller(
@@ -100,10 +208,20 @@ async def caller(
 
 @app.exception_handler(_Unauthorized)
 async def _unauthorized(_: Request, __: _Unauthorized) -> Response:
-    REQUESTS.labels(route="*", status="401").inc()
     return JSONResponse(
         {"detail": "no usable identity (X-Fleet-User / X-Fleet-Role)"},
         status_code=401,
+    )
+
+
+@app.exception_handler(_Unavailable)
+async def _unavailable(_: Request, __: _Unavailable) -> Response:
+    # Same contract ingest-api offers when JetStream is unreachable: 503 plus a
+    # Retry-After, so a client backs off instead of hammering a loaded database.
+    return JSONResponse(
+        {"detail": "database unavailable, retry shortly"},
+        status_code=503,
+        headers={"Retry-After": "5"},
     )
 
 
@@ -112,28 +230,54 @@ def _scope(who: Caller) -> dict:
     return {"whole_fleet": who.sees_whole_fleet, "user_id": who.user_id}
 
 
+def _stale() -> dict:
+    """The reading window FLEET and SUMMARY bound themselves on.
+
+    One value, one place: it is the same number `_status()` uses to call a
+    vehicle offline, which is what makes a wider window in SQL pure waste.
+
+    A number, not `f"{n} seconds"`. This is server-side config and an int, so
+    the exponent-notation bug that made `?hours=1e-8` a 500 could not have bitten
+    here — but queries.py's third convention is that *no* interval is built from
+    text, and leaving one instance behind would be the precedent the next
+    interval gets copied from.
+    """
+    return {"stale_s": float(settings.stale_after_seconds)}
+
+
 # --------------------------------------------------------------------------- #
 # Plumbing
 # --------------------------------------------------------------------------- #
 
 
-async def _fetch(route: str, sql: str, params: dict) -> list[dict]:
+async def _fetch(statement: str, sql: str, params: dict) -> list[dict]:
+    """Run one statement. `statement` is its label, not a route name — see
+    QUERY_SECONDS, and note `series` and `ack` each pass two different ones."""
     assert _pool is not None  # lifespan opened it
-    with QUERY_SECONDS.labels(route=route).time():
-        async with _pool.connection() as conn:
-            async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(sql, params)
-                return await cur.fetchall() if cur.description else []
+    try:
+        with QUERY_SECONDS.labels(statement=statement).time():
+            async with _pool.connection() as conn:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(sql, params)
+                    return await cur.fetchall() if cur.description else []
+    except (PoolTimeout, OperationalError) as exc:
+        # Every call site funnels through here, so this is the one place that
+        # has to know the difference between "the database said no" and "the
+        # service is broken". Raised rather than returned so no route body has
+        # to remember to check.
+        log.warning(
+            "database unavailable",
+            extra={"statement": statement, "error": f"{type(exc).__name__}: {exc}"[:200]},
+        )
+        raise _Unavailable() from exc
 
 
-def _ok(route: str, payload) -> JSONResponse:
-    REQUESTS.labels(route=route, status="200").inc()
+def _ok(payload) -> JSONResponse:
     return JSONResponse(_encode(payload))
 
 
-def _not_found(route: str, detail: str) -> JSONResponse:
+def _not_found(detail: str) -> JSONResponse:
     # 404 rather than 403 for anything the caller may not see (§6.6).
-    REQUESTS.labels(route=route, status="404").inc()
     return JSONResponse({"detail": detail}, status_code=404)
 
 
@@ -188,17 +332,19 @@ async def summary(who: Caller = Depends(caller)) -> Response:
     rows = await _fetch(
         "summary",
         queries.SUMMARY,
-        _scope(who) | {"stale": f"{settings.stale_after_seconds} seconds"},
+        _scope(who) | _stale(),
     )
-    return _ok("summary", rows[0] | {"role": who.role, "user_id": who.user_id})
+    return _ok(rows[0] | {"role": who.role, "user_id": who.user_id})
 
 
 @app.get("/api/v1/vehicles")
 async def list_vehicles(who: Caller = Depends(caller)) -> Response:
     rows = await _fetch(
-        "vehicles", queries.FLEET, _scope(who) | {"vehicle_id": None}
+        "vehicles",
+        queries.FLEET,
+        _scope(who) | _stale() | {"vehicle_id": None},
     )
-    return _ok("vehicles", [_shape_vehicle(r) for r in rows])
+    return _ok([_shape_vehicle(r) for r in rows])
 
 
 @app.get("/api/v1/vehicles/{vehicle_id}")
@@ -207,11 +353,13 @@ async def get_vehicle(
     who: Caller = Depends(caller),
 ) -> Response:
     rows = await _fetch(
-        "vehicle", queries.FLEET, _scope(who) | {"vehicle_id": vehicle_id}
+        "vehicle",
+        queries.FLEET,
+        _scope(who) | _stale() | {"vehicle_id": vehicle_id},
     )
     if not rows:
-        return _not_found("vehicle", f"no vehicle '{vehicle_id}'")
-    return _ok("vehicle", _shape_vehicle(rows[0]))
+        return _not_found(f"no vehicle '{vehicle_id}'")
+    return _ok(_shape_vehicle(rows[0]))
 
 
 @app.get("/api/v1/vehicles/{vehicle_id}/series")
@@ -225,18 +373,18 @@ async def get_series(
     if unknown:
         # The known set is fc_common's, so this list cannot drift from what the
         # sim actually emits (§5.1).
-        REQUESTS.labels(route="series", status="400").inc()
         return JSONResponse(
             {"detail": f"unknown metric(s): {', '.join(sorted(unknown))}"},
             status_code=400,
         )
 
-    hours = min(hours, settings.max_window_hours)
-    window_seconds = hours * 3600
-    # Bucket wide enough that the response can never exceed max_series_points
-    # per metric, whatever window is asked for. Ceil, not round: rounding down
-    # at the boundary puts the result one point over the cap.
-    bucket = max(1, math.ceil(window_seconds / settings.max_series_points))
+    # Clamped and shaped in queries.py, beside the statement that consumes it,
+    # and as numbers rather than interval text — see series_window.
+    window = queries.series_window(
+        hours,
+        max_window_hours=settings.max_window_hours,
+        max_series_points=settings.max_series_points,
+    )
 
     rows = await _fetch(
         "series",
@@ -245,8 +393,8 @@ async def get_series(
         | {
             "vehicle_id": vehicle_id,
             "metrics": list(metric),
-            "window": f"{window_seconds} seconds",
-            "bucket": f"{bucket} seconds",
+            "window_s": window["window_seconds"],
+            "bucket_s": window["bucket_seconds"],
         },
     )
 
@@ -255,10 +403,12 @@ async def get_series(
     # the empty path, so the common case stays one round trip.
     if not rows:
         exists = await _fetch(
-            "series", queries.FLEET, _scope(who) | {"vehicle_id": vehicle_id}
+            "series",
+            queries.FLEET,
+            _scope(who) | _stale() | {"vehicle_id": vehicle_id},
         )
         if not exists:
-            return _not_found("series", f"no vehicle '{vehicle_id}'")
+            return _not_found(f"no vehicle '{vehicle_id}'")
 
     series: dict[str, list] = {m: [] for m in metric}
     for row in rows:
@@ -271,11 +421,12 @@ async def get_series(
             }
         )
     return _ok(
-        "series",
         {
             "vehicle_id": vehicle_id,
-            "bucket_seconds": bucket,
-            "window_hours": hours,
+            # Both back out as the same JSON types the UI already reads: an
+            # integer bucket width and a float window.
+            "bucket_seconds": int(window["bucket_seconds"]),
+            "window_hours": window["hours"],
             "units": {m: METRICS[m].unit for m in metric},
             "series": series,
         },
@@ -294,7 +445,7 @@ async def get_trips(
         _scope(who)
         | {"vehicle_id": vehicle_id, "limit": min(limit, settings.max_rows)},
     )
-    return _ok("trips", rows)
+    return _ok(rows)
 
 
 @app.get("/api/v1/alerts")
@@ -314,7 +465,7 @@ async def list_alerts(
             "limit": min(limit, settings.max_rows),
         },
     )
-    return _ok("alerts", rows)
+    return _ok(rows)
 
 
 @app.post("/api/v1/alerts/{alert_id}/ack")
@@ -322,6 +473,38 @@ async def ack_alert(
     alert_id: int = Path(ge=1),
     who: Caller = Depends(caller),
 ) -> Response:
+    # The one write in this service, and the only route that asks whether the
+    # caller was actually *authenticated* rather than merely resolved.
+    #
+    # `Caller.verified` has existed since this module was written and was read
+    # nowhere, so the dev header path — which sets it False, because a header is
+    # not a credential — could write. That made the ack a CSRF target: the route
+    # needs no custom header, so a cross-site `<form method="POST">` is a
+    # CORS-*simple* request (no preflight, no CORSMiddleware required, request
+    # delivered, row committed), and `alert_id` is a BIGSERIAL, so a loop over
+    # 1..N from any page an operator visits mass-acknowledges the fleet. The
+    # attacker never needs to read a response, so same-origin policy does not
+    # help.
+    #
+    # Gating on `verified` makes the whole dev path read-only, which is what the
+    # plan's containment argument ("reachable solely through the SSH bastion
+    # tunnel") already assumes it is. P3's JWT path sets verified=True and this
+    # route starts working again with no change here.
+    #
+    # 404 rather than 401/403, via the same helper every other route uses: the
+    # §6.6 rule is that a caller who may not act on an alert learns nothing
+    # about whether it exists, and an unverified caller may not act on any.
+    #
+    # `allow_dev_writes` is read here and nowhere else, so the demo flag cannot
+    # quietly become a general-purpose write permission: a second write route
+    # would have to name it again, in its own diff, where a reviewer sees it.
+    if not who.may_write(allow_dev_writes=settings.allow_dev_writes):
+        log.warning(
+            "unverified caller attempted a write",
+            extra={"alert_id": alert_id, "role": who.role},
+        )
+        return _not_found(f"no alert {alert_id}")
+
     params = _scope(who) | {"alert_id": alert_id}
     rows = await _fetch("ack", queries.ACK, params)
     if rows:
@@ -329,15 +512,15 @@ async def ack_alert(
             "alert acknowledged",
             extra={"alert_id": alert_id, "by": who.user_id, "role": who.role},
         )
-        return _ok("ack", rows[0])
+        return _ok(rows[0])
 
     # Nothing updated: either already acknowledged, or not visible to this
     # caller. The lookup tells those apart — and collapses "no such alert" and
     # "someone else's alert" into the same 404.
     existing = await _fetch("ack", queries.ACK_LOOKUP, params)
     if not existing:
-        return _not_found("ack", f"no alert {alert_id}")
-    return _ok("ack", existing[0])
+        return _not_found(f"no alert {alert_id}")
+    return _ok(existing[0])
 
 
 # --------------------------------------------------------------------------- #

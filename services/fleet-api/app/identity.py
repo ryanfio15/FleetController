@@ -43,6 +43,28 @@ class Caller:
     def sees_whole_fleet(self) -> bool:
         return self.role not in SCOPED_ROLES
 
+    def may_write(self, *, allow_dev_writes: bool) -> bool:
+        """Whether this caller may perform the one write the API offers.
+
+        Read scope is a question about *who* the caller is, which is the
+        predicate in queries.py. Write permission is a question about whether we
+        know that at all — a header is a claim, not a credential, so the dev
+        path sets `verified=False` and does not get to commit rows.
+
+        `allow_dev_writes` is the demo escape hatch (settings.py explains what
+        accepting it costs). It is a parameter rather than a module-level import
+        of `settings` on purpose: this module is deliberately free of every
+        dependency except the standard library, which is what lets the decision
+        be unit-tested in a CI that installs no fastapi, no psycopg and no
+        database. Keep it that way.
+
+        Note what this does *not* consult: the role. An `admin` on the dev path
+        is no more verified than an `owner` is, so being admin does not buy a
+        write. Once P3's JWT path sets verified=True this returns True on its
+        own and the flag stops mattering.
+        """
+        return self.verified or allow_dev_writes
+
 
 def _looks_like_uuid(value: str) -> bool:
     """Cheap shape check, not a parse.
