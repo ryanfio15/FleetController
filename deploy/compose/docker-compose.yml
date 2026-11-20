@@ -11,15 +11,36 @@ name: fleetcontroller
 x-build: &repo-root
   context: ../..
 
+# Every published port below is bound to 127.0.0.1 on purpose.
+#
+# A bare "5432:5432" publishes on *all* host interfaces, and Docker's
+# port-forward rules sit ahead of the host firewall on Linux. That put an
+# unauthenticated NATS, a TimescaleDB holding the example password that fc.sh
+# copies into .env on first run, and an anonymous-Admin Grafana on the campus
+# wifi / hotel / cafe LAN: anyone on the same L2 could publish straight to
+# TELEMETRY.*, insert fabricated readings for any vehicle_id -- bypassing
+# ingest's validation and the cert-CN identity model that is this project's
+# headline security property -- or read and write the whole database. Grafana
+# Admin includes datasource editing, and the Postgres datasource carries
+# FC_DB_USER/FC_DB_PASSWORD, so the query proxy was arbitrary SQL for an
+# anonymous visitor.
+#
+# The plan's justification for the anonymous Grafana is specific to the cluster
+# ("reachable only through the SSH bastion tunnel"). No equivalent boundary
+# exists here, and every host-port use case in this repo is localhost-only, so
+# this costs nothing: `./fc.sh verify`, http://localhost:8088/ and the Grafana
+# link all behave identically.
 services:
   # ------------------------------------------------------------- data tier --
   timescaledb:
     image: timescale/timescaledb:2.17.2-pg16
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
-    ports: ["5432:5432"]          # exposed so you can psql from the host
+    # Loopback only: psql from the host, not from the subnet.
+    ports: ["127.0.0.1:5432:5432"]
     volumes:
       - timescale-data:/var/lib/postgresql/data
     healthcheck:
@@ -44,10 +65,13 @@ services:
 
   nats:
     image: nats:2.10-alpine
+    restart: unless-stopped
     # 8222 is the monitoring endpoint KEDA will scrape for consumer lag in
     # Stage 2. Exposed here so the same lag number is visible locally.
     command: ["-js", "-sd", "/data", "-m", "8222"]
-    ports: ["4222:4222", "8222:8222"]
+    # This server runs with no authentication at all, which is fine on a private
+    # bridge network and was not fine on every host interface.
+    ports: ["127.0.0.1:4222:4222", "127.0.0.1:8222:8222"]
     volumes:
       - nats-data:/data
     healthcheck:
@@ -61,6 +85,7 @@ services:
     build:
       <<: *repo-root
       dockerfile: services/ingest-api/Dockerfile
+    restart: unless-stopped
     depends_on:
       nats: {condition: service_healthy}
     environment:
@@ -72,7 +97,10 @@ services:
       INGEST_ALLOW_INSECURE_IDENTITY: ${INGEST_ALLOW_INSECURE_IDENTITY:-true}
       INGEST_MAX_READINGS_PER_BATCH: ${INGEST_MAX_READINGS_PER_BATCH:-500}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    ports: ["8080:8080"]
+    # Loopback only. With INGEST_ALLOW_INSECURE_IDENTITY=true below, this
+    # endpoint trusts the body's vehicle_id outright, so publishing it on the
+    # LAN let anyone insert readings for any vehicle.
+    ports: ["127.0.0.1:8080:8080"]
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request;urllib.request.urlopen('http://localhost:8080/healthz')"]
@@ -85,6 +113,10 @@ services:
     build:
       <<: *repo-root
       dockerfile: services/stream-processor/Dockerfile
+    # One processor dying stops all writes while ingest keeps returning 202 and
+    # JetStream keeps accepting, so the pipeline looks healthy from every
+    # direction except the database.
+    restart: unless-stopped
     depends_on:
       nats: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
@@ -95,7 +127,7 @@ services:
     # Ephemeral host port, not a fixed one: this deployment is the KEDA scaling
     # target, so it has to be scalable locally too. Find a replica's metrics
     # with `docker compose port --index 2 processor 9100`.
-    ports: ["9100"]
+    ports: ["127.0.0.1::9100"]
     # Scale past 1 to prove the stateless design holds:
     #   ./fc.sh scale-processor 3
     # Replicas share one durable pull consumer, so each message is still
@@ -106,12 +138,22 @@ services:
     build:
       <<: *repo-root
       dockerfile: services/vehicle-sim/Dockerfile
+    # Safe now that the ordinal claim is a lease rather than a tombstone: a
+    # restarting sim reclaims its *own* ordinal by hostname instead of taking
+    # the next free one, so auto-restart no longer burns through the fleet.
+    restart: unless-stopped
     depends_on:
       ingest: {condition: service_healthy}
     environment:
       SIM_INGEST_URL: http://ingest:8080/v1/telemetry
       SIM_SAMPLE_HZ: ${SIM_SAMPLE_HZ:-1}
-      SIM_BATCH_SECONDS: ${SIM_BATCH_SECONDS:-10}
+      # 2, not 10. This was the last place the pre-§14 value survived --
+      # settings.py defaults to 2.0, deploy/k8s/base/vehicle-sim.yaml hardcodes
+      # "2" and .env.example sets 2 -- so anyone running `docker compose -f ...`
+      # directly, or whose .env predates that line, silently got an 11 s
+      # worst-case end-to-end latency against a 5 s SLO, and `verify` did not
+      # flag it.
+      SIM_BATCH_SECONDS: ${SIM_BATCH_SECONDS:-2}
       SIM_FAULT: ${SIM_FAULT:-none}
       SIM_IDENTITY_DIR: /identity
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -129,6 +171,7 @@ services:
     build:
       <<: *repo-root
       dockerfile: services/fleet-api/Dockerfile
+    restart: unless-stopped
     depends_on:
       migrate: {condition: service_completed_successfully}
     environment:
@@ -137,8 +180,21 @@ services:
       # environment yet, and the day it does, this flips in both (§4 rule 2 —
       # the difference between environments is what is in the environment).
       FLEET_ALLOW_DEV_IDENTITY: ${FLEET_ALLOW_DEV_IDENTITY:-true}
+      # Compose only, and deliberately NOT in the cluster manifests: it lets a
+      # header-only caller perform the ack write, so that the walkthrough's
+      # `./fc.sh fault overheat` → Acknowledge step works here. The header path
+      # sets Caller.verified=False, and without this the button answers 404.
+      #
+      # Accepting it means accepting the CSRF path on that one route (any page
+      # the operator visits can POST the ack cross-site with no preflight), which
+      # is tolerable for a loopback-bound demo stack and is not tolerable in a
+      # cluster. fleet-api defaults it to false, so Kubernetes gets the closed
+      # behaviour by saying nothing at all — see services/fleet-api/app/settings.py.
+      FLEET_ALLOW_DEV_WRITES: ${FLEET_ALLOW_DEV_WRITES:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    ports: ["${FLEET_API_PORT:-8081}:8081"]
+    # FLEET_ALLOW_DEV_IDENTITY=true above means the caller is whoever
+    # X-Fleet-User and X-Fleet-Role claim to be, so this is loopback-only too.
+    ports: ["127.0.0.1:${FLEET_API_PORT:-8081}:8081"]
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request;urllib.request.urlopen('http://localhost:8081/healthz')"]
@@ -151,6 +207,7 @@ services:
     build:
       <<: *repo-root
       dockerfile: services/web-ui/Dockerfile
+    restart: unless-stopped
     depends_on:
       fleet-api: {condition: service_healthy}
     # There is no ingress-nginx here, so this nginx does what ingress-nginx
@@ -161,11 +218,14 @@ services:
     # exactly that reason; in Kubernetes the Ingress carries the same routing.
     volumes:
       - ./web-ui-gateway.conf:/etc/nginx/conf.d/default.conf:ro
-    ports: ["${WEB_UI_PORT:-8088}:8080"]
+    # The one port a human actually opens. Loopback because it proxies /api and
+    # /grafana, so publishing it on the LAN published those two as well.
+    ports: ["127.0.0.1:${WEB_UI_PORT:-8088}:8080"]
 
   # --------------------------------------------------------------- grafana --
   grafana:
     image: grafana/grafana:11.4.0
+    restart: unless-stopped
     depends_on:
       timescaledb: {condition: service_healthy}
     environment:
@@ -186,7 +246,13 @@ services:
       FC_DB_USER: ${POSTGRES_USER}
       FC_DB_PASSWORD: ${POSTGRES_PASSWORD}
       FC_DB_NAME: ${POSTGRES_DB}
-    ports: ["${GRAFANA_PORT:-3000}:3000"]
+    # Anonymous + Admin is a documented, deliberate Stage 0 tradeoff (§3/§7,
+    # remediated in P3). Publishing it on every host interface was not: Admin
+    # includes datasource editing, and the Postgres datasource below carries
+    # FC_DB_USER/FC_DB_PASSWORD, so the datasource query proxy was arbitrary SQL
+    # against the fleet database for anyone on the subnet. Binding to loopback
+    # preserves the exit criterion exactly and does not wait for P3.
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
     volumes:
       - ../grafana/provisioning:/etc/grafana/provisioning:ro
       - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
