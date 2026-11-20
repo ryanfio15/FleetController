@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS readings (
 
 -- 1 day is right at the 3-car scale of Stage 0. Drop to 1-4 hours past ~10
 -- cars so a chunk plus its index stays small relative to RAM (§6.4).
+--
+-- Superseded: 004 calls `set_chunk_time_interval('readings', INTERVAL '2
+-- hours')` because the project targets 50 cars. The value below is kept as
+-- written so this applied migration's text does not change (migrate.sh tracks
+-- migrations by filename and would not re-apply an edit anyway); 004 is the
+-- only place to change it.
 SELECT create_hypertable('readings', 'ts',
                          chunk_time_interval => INTERVAL '1 day',
                          if_not_exists       => TRUE);
