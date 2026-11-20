@@ -9,6 +9,10 @@ class Settings(BaseSettings):
     subject_filter: str = "TELEMETRY.*"
     durable_name: str = "processor"
 
+    # Where a batch goes when it can never succeed. Declared by ingest-api
+    # alongside TELEMETRY (§6.2); the processor only publishes to it.
+    dlq_subject: str = "TELEMETRY_DLQ"
+
     # One durable pull consumer shared by every replica, so KEDA can scale this
     # deployment 1..6 and each message is still processed exactly once (§6.2).
     # A pull fetch returns when it has `fetch_batch` messages OR the timeout
@@ -20,11 +24,46 @@ class Settings(BaseSettings):
     fetch_timeout_seconds: float = 1.0
     ack_wait_seconds: int = 30
     max_ack_pending: int = 2000
-    max_deliver: int = 5
+
+    # A-101. This was 5, which at a flat 5 s nak delay gave a batch about 20-25
+    # seconds of total retry budget before JetStream stopped delivering it
+    # forever. Any TimescaleDB restart — image pull, OOM at the 4Gi limit, node
+    # drain, PVC remount — exceeds that, and so does a cold start where the
+    # migrate Job has not finished and `readings` does not exist yet. The budget
+    # has to outlast an infrastructure outage, not a statement.
+    #
+    # `max_deliver` is now the backstop for *infra* retries only: a payload that
+    # can never succeed is terminated on its first delivery via the DLQ, so it
+    # never consumes this budget.
+    #
+    # The budget is ~8 hours, not the ~16.6 h a naive sum of the backoff gives.
+    # `ack_wait_seconds` (30) is shorter than the backoff ceiling (60), so past
+    # the fourth delivery a redelivery is triggered by ack-wait expiry rather
+    # than by the nak delay, and the effective cost per delivery is ~30 s. In
+    # practice the binding limit is tighter still: the stream's `max_bytes`
+    # fills in ~4 h at 50 cars, so bytes, not deliveries and not `max_age`,
+    # is what ends the retry.
+    max_deliver: int = 1000
+
+    # Exponential backoff ceiling for the infra-error nak. Doubles from 1 s.
+    infra_backoff_max_seconds: float = 60.0
+
+    # A-112's keepalive is driven off `ack_wait_seconds` directly — the risk is
+    # wall-clock, not message count — so there is no separate knob here. See
+    # `_extend_ack_deadlines` in main.py.
 
     db_dsn: str = "postgresql://fleet:devpassword@timescaledb:5432/fleet"
     db_pool_min: int = 1
-    db_pool_max: int = 4
+
+    # 2, not 4. This wave gave the lag gauge an honest value and raised
+    # `max_deliver`, which together make a KEDA scale-up to 6 replicas
+    # reachable on the first database restart rather than only under sustained
+    # load. At 4 that is 24 of TimescaleDB's 50 connections from this
+    # deployment alone, and fleet-api's pool went 4 -> 10 in the same wave, so
+    # 36/50 before Grafana or pg-backup connect. The rollup takes one short
+    # checkout per statement and `handle()` one per batch, so 2 per replica is
+    # ample; raising it again needs the connection budget recomputed.
+    db_pool_max: int = 2
 
     metrics_port: int = 9100
 
