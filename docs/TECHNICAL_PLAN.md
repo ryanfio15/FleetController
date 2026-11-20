@@ -321,10 +321,10 @@ G1 fix in §6.3 possible later without a schema change.
 
 ```
 Stream   TELEMETRY   subjects TELEMETRY.*   file storage
-         max_age 24h   max_bytes 4GB   duplicate_window 2m   discard old
+         max_age 24h   max_bytes 4GB   duplicate_window 2m   discard new
 Consumer processor   durable, PULL, ack_explicit
-         max_ack_pending 2000   ack_wait 30s   max_deliver 5
-         → DLQ subject TELEMETRY_DLQ after max_deliver
+         max_ack_pending 2000   ack_wait 30s   max_deliver 1000
+         → DLQ subject TELEMETRY_DLQ immediately on a poison payload
 ```
 
 A **pull** consumer shared by all replicas is what makes "replicas share one durable
