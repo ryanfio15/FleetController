@@ -28,18 +28,49 @@ jobs:
         with:
           python-version: "3.12" # matches the service Dockerfiles
           cache: pip
+          # Without this the cache key globs **/requirements.txt, which does
+          # not match requirements-dev.txt — so editing the file that actually
+          # drives the install would not rotate the key. Both paths are listed
+          # because requirements-dev.txt pulls the service pins in by reference
+          # (`-r services/<svc>/requirements.txt`), so a bump there has to
+          # rotate the key too.
+          cache-dependency-path: |
+            requirements-dev.txt
+            services/*/requirements.txt
 
       - name: Install
-        # fc_common brings pydantic and pydantic-settings with it. The unit
-        # tests deliberately need nothing else: the sim's identity and
-        # credential logic lives in app/identity.py precisely so it is testable
-        # without httpx or prometheus-client.
+        # One file, shared with `./fc.sh test`, so the two cannot drift. This
+        # step used to be `pip install ./libs/fc_common pytest` with a comment
+        # claiming the unit tests "deliberately need nothing else". That was
+        # true when the only service-side test was app/identity.py, which is
+        # import-light on purpose. It stopped being true the moment tests
+        # arrived for the modules that *use* it: without the service
+        # requirements, httpx, fastapi, nats-py and prometheus-client are
+        # absent, every test that touches an `app.main` is skipped, and a
+        # SyntaxError or a bad import in any service entrypoint passes CI green
+        # and is published to GHCR by the `images` job below.
         run: |
           python -m pip install --upgrade pip
-          pip install ./libs/fc_common pytest
+          pip install -r requirements-dev.txt
 
       - name: Unit tests
-        run: python -m pytest tests/ -v
+        # -ra so a dependency that quietly went missing shows up as a named
+        # skip in the log rather than as a smaller green number.
+        #
+        # Exactly two skips are expected here, both by design:
+        #   tests/unit/test_rollup_sql.py        needs psycopg *and* FC_TEST_DSN
+        #                                        pointing at a throwaway
+        #                                        TimescaleDB, so it is inert
+        #                                        until there is an integration
+        #                                        job to run it in. See the
+        #                                        "deliberately absent" note in
+        #                                        requirements-dev.txt.
+        #   tests/unit/test_rollup_statements.py one assertion-level skip
+        #                                        (trips_watermark does not
+        #                                        touch readings).
+        # Any *other* skip is a regression in requirements-dev.txt — a module
+        # that silently stopped exercising a service entrypoint.
+        run: python -m pytest tests/ -v -ra
 
   manifests:
     runs-on: ubuntu-latest

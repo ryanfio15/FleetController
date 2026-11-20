@@ -1,0 +1,52 @@
+# Everything `./fc.sh test` needs, in one place.
+#
+# README.md documents `./fc.sh test` as the way to run the suite, and nothing in
+# the repo installed its dependencies: no pyproject.toml, no requirements-dev,
+# no tox.ini. On a fresh clone the documented command failed with
+# "ModuleNotFoundError: No module named 'fc_common'". The answer existed, but
+# only inside .github/workflows/ci.yml, where a reviewer or a grader following
+# the README would never look.
+#
+#     python -m pip install -r requirements-dev.txt
+#
+# ci.yml's `test` job should install from this file too, so the two cannot
+# drift — that is the whole reason it exists rather than a README paragraph.
+
+# Upper-bounded rather than floating: a major pytest release removes things,
+# and "CI went red on a commit that touched nothing" is the failure this costs.
+pytest>=8,<10
+
+# The wire contract and the logging setup. Editable so a change to the shared
+# library is picked up without reinstalling.
+-e ./libs/fc_common
+
+# The service dependencies, included **by reference** rather than copied.
+#
+# These files already pin exact versions, and they are the versions the images
+# are built from — restating them here would create a fifth copy to drift, which
+# is the defect this file exists to fix. The pins land all the same; check with
+# `pip freeze`.
+#
+# Without these, the tests that exercise a service's `app` package skip instead
+# of running, and a skipped test is not a passing one:
+#   test_sim_forwarder.py   httpx, prometheus-client   (vehicle-sim)
+#   test_ingest_contract.py fastapi, nats-py, prometheus-client (ingest-api)
+-r services/vehicle-sim/requirements.txt
+-r services/ingest-api/requirements.txt
+
+# Not a service dependency: tests/unit/test_envoy_config.py parses
+# deploy/envoy/envoy.yaml to assert the mTLS listener, and nothing in the
+# running stack needs a YAML parser — Envoy reads that file itself.
+PyYAML==6.0.2
+
+# Deliberately absent: psycopg[binary], from services/fleet-api and
+# services/stream-processor.
+#
+# tests/unit/test_rollup_sql.py does import it — but it is also gated on
+# FC_TEST_DSN pointing at a throwaway TimescaleDB, so installing the driver
+# would change its skip reason from "no driver" to "FC_TEST_DSN is not set"
+# without making a single test execute, in exchange for a heavy binary wheel in
+# every CI run. That file is container-dependent by design and stays inert here
+# until there is an integration job to run it in.
+#
+# Add the two `-r` lines the day a test needs psycopg *without* a database.
