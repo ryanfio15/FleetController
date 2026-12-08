@@ -1,27 +1,66 @@
-# FABRIC provisioning
+# `deploy/fabric/` — provisioning the real cluster
 
-One script does the whole thing — slice, RKE2, dependencies, application:
+FABRIC is a national research testbed. One script in this directory does the
+whole deployment: allocates five virtual machines, networks them, installs an
+RKE2 Kubernetes cluster, installs the dependencies, and applies the application.
 
 ```bash
 python deploy/fabric/fleetctl.py check     # read-only; creates nothing
-python deploy/fabric/fleetctl.py up        # the rest
+python deploy/fabric/fleetctl.py up        # everything else
 ```
 
-`up` is safe to re-run. It reuses an existing slice, skips RKE2 where it is
+`up` is **safe to re-run.** It reuses an existing slice, skips RKE2 where it is
 already installed, and re-applies the manifests.
 
-> **Not yet run against the real testbed.** The script is written to fablib's
-> documented API, but FABRIC-side behaviour — site capacity, image names, how
-> long post-boot config takes — could not be verified without a slice. That is
-> what `check` is for: it talks to FABRIC read-only and creates nothing, so a
-> wrong API call surfaces there at no cost. Expect to iterate once on the first
-> real run.
+> ### ⚠ Not yet run against the real testbed
+>
+> The script is written to the documented `fablib` API, but FABRIC-side
+> behaviour — site capacity, image names, how long post-boot configuration takes
+> — could not be verified without an allocation. **That is what `check` is
+> for:** it talks to FABRIC read-only and creates nothing, so a wrong API call
+> surfaces there at no cost. Expect to iterate once on the first real run.
+
+Parent: [`deploy/README.md`](../README.md) · The manifests it applies:
+[`deploy/k8s/overlays/fabric/`](../k8s/overlays/fabric/README.md)
+
+---
+
+## Contents
+
+| File | What it is | Committed? |
+|---|---|---|
+| `fleetctl.py` | The whole provisioning tool — about 2,500 lines | Yes |
+| `requirements.txt` | `fablib` and its dependencies, pinned | Yes |
+| `kubeconfig` | Fetched from the control-plane node | **No — gitignored** |
+
+---
+
+## Table of contents
+
+- [Setup, once](#setup-once)
+- [First deploy: publish the images](#first-deploy-publish-the-images)
+- [What `up` does](#what-up-does)
+- [Node layout](#node-layout)
+- [The tunnel](#the-tunnel)
+- [`ssh-config`](#ssh-config-the-same-thing-written-down)
+- [Why the inline command is quoted the way it is](#ssh_quoting)
+- [When a stage is slow or fails](#when-a-stage-is-slow-or-fails)
+- [Afterwards, and leases](#afterwards-and-leases)
+- [Two values you do not supply](#two-values-you-do-not-supply)
+- [Secrets](#secrets)
+- [Deliberate single point of failure](#deliberate-single-point-of-failure)
+- [Command reference](#command-reference)
+- [Gotchas](#gotchas)
+
+---
 
 ## Setup, once
 
-**1. A virtualenv.** fablib pins a lot and supports a narrower Python range
-than the newest release, so don't install it into system Python, and name the
-interpreter rather than taking whatever `python` happens to be:
+### 1. A virtual environment
+
+`fablib` pins a lot of dependencies and supports a narrower Python range than
+the newest release. Do **not** install it into system Python, and name the
+interpreter explicitly rather than taking whatever `python` happens to be.
 
 ```powershell
 # PowerShell
@@ -38,159 +77,264 @@ pip install -r deploy/fabric/requirements.txt
 ```
 
 `source` is a bash builtin — in PowerShell it is `.\...\Activate.ps1`, and a
-leading `/` on the path points at the drive root rather than here. If
-PowerShell refuses to run the script at all, the execution policy is blocking
-it: `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
+leading `/` on the path points at the drive root rather than at this directory.
+If PowerShell refuses to run the activation script, the execution policy is
+blocking it:
 
-**Check the version took.** `python --version` inside the venv has to say
-3.12.x. `py -3.12` does not always bind the version it is given, and a venv
-built on the wrong interpreter still installs fablib and still imports it —
-it just takes the failure later, mid-provision. `cat .venv-fabric/pyvenv.cfg`
-names the real base interpreter. To pin it beyond doubt:
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+#### Check the version actually took
 
 ```bash
-py -3.12 -c "import sys; print(sys.executable)"   # then pass that path to -m venv
+python --version        # must say 3.12.x
+cat .venv-fabric/pyvenv.cfg    # names the real base interpreter
 ```
 
-**2. A token and `~/.fabric_rc`.** Download a fresh token from the FABRIC
-portal, then copy [`fabric_rc.example`](fabric_rc.example) to `~/.fabric_rc`
-and fill in the two empty values — your project GUID and your bastion
-username. Everything else is a path.
+**`py -3.12` does not always bind the version it is given.** A virtual
+environment built on the wrong interpreter still installs `fablib` and still
+imports it — it just takes the failure later, **mid-provision**, which is the
+most expensive moment for it to happen.
 
-```sh
-cp deploy/fabric/fabric_rc.example ~/.fabric_rc
+To pin it beyond doubt:
+
+```bash
+py -3.12 -c "import sys; print(sys.executable)"   # pass that path to -m venv
 ```
 
-The script sources this file itself — a plain `python fleetctl.py` in a terminal
-does not pick it up the way a Jupyter kernel does, which is the usual reason
-something works in a notebook and not here. Missing settings are reported by
-name before anything is created.
+### 2. The credential bundle
 
-**Write the paths absolute.** `load_fabric_rc` assigns the values literally
-rather than running a shell, and the later `expanduser()` only handles `~`, so
-a `$HOME/...` path reaches `Path()` as the four characters `$HOME` and fails
-the file check naming a filename with a dollar sign in it.
+Keep the token, the rc file and both keypairs in **one directory outside the
+checkout** — a sibling of it, which is where the script looks first.
 
-**3. Two keypairs.** One authenticates you to `bastion.fabric-testbed.net`;
-the other is injected into each VM's `authorized_keys` when the slice is
-created. Neither can be a passphrase-protected key, because the script drives
-SSH non-interactively.
+FABRIC issues **two separate keypairs**: one for the bastion host and one for
+the slivers (the virtual machines). They are not interchangeable, and offering
+the wrong one produces a misleading error — see [Gotchas](#gotchas).
 
-```sh
-ssh-keygen -t rsa -b 3072 -N "" -f ~/.ssh/fabric_bastion_key
-ssh-keygen -t rsa -b 3072 -N "" -f ~/.ssh/fabric_sliver_key
-```
+The script searches for the bundle in this order:
 
-Register both `.pub` halves in the portal. On Windows, `chmod 600` does not
-change what OpenSSH sees — it reads the ACL — so if `tunnel` reports
-`UNPROTECTED PRIVATE KEY FILE`, fix it with
-`icacls <key> /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:R"`.
+| Source | Notes |
+|---|---|
+| `FABRIC_RC` | Names an rc file directly |
+| `FABRIC_HOME` | Names the bundle directory |
+| A sibling of the checkout | The default, and the recommended layout |
 
-**Tokens expire.** A 401 or 403 from `check` means download a new one; it does
-not mean anything is misconfigured.
+Shell exports win over values in the rc file. A missing rc file produces an
+error naming **every location searched**, rather than a generic failure. Paths
+inside the rc file that are relative to the home directory resolve into the
+bundle; values that are not paths are not turned into paths.
+
+---
 
 ## First deploy: publish the images
 
-**Do this before the first `up`.** Unlike kind, FABRIC VMs cannot be
-side-loaded — they pull from GHCR, so the images have to exist there first:
+The FABRIC nodes pull images from the GitHub Container Registry
+**anonymously** — there are no image pull secrets in these manifests.
+
+**A brand-new registry package is private by default.** Until you change the
+visibility, all five workloads sit in `ImagePullBackOff` and
+`kubectl describe pod` reports a **401 authorization failure** against
+`ghcr.io`, which reads like a mistyped tag rather than a permissions setting.
 
 ```bash
-echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
-./fc.sh k8s-push          # builds all five, pushes them as sha-<full-sha>
+./fc.sh k8s-push     # builds and pushes all five; prints the five direct links
 ```
 
-The token needs `write:packages`. `fleetctl.py` defaults the overlay's tag to
-`sha-$(git rev-parse HEAD)`, which is what CI publishes for the same commit
-(`type=sha,format=long`), so a pushed commit and a CI-built commit are the same
-image. Override with `up --image-tag <tag>`.
+Then for each of `ingest-api`, `stream-processor`, `vehicle-sim`, `fleet-api`
+and `web-ui`:
 
-**Then make the five packages public — this is the one step with no error
-message.** A newly created GHCR package is **private by default**, and the
-FABRIC nodes pull anonymously; these manifests carry no `imagePullSecrets`. A
-private package leaves all five workloads `ImagePullBackOff` and
-`kubectl describe pod` shows a **401 authorization failure against `ghcr.io`**
-— which reads like a mistyped tag or a missing image, not a visibility setting,
-and sends you looking at the overlay instead of at GitHub.
+> **Packages → the package → Package settings → Danger Zone → Change visibility
+> → Public**
 
-For each of `ingest-api`, `stream-processor`, `vehicle-sim`, `fleet-api`,
-`web-ui`:
-
-> **Packages → the package → Package settings → Danger Zone → Change
-> visibility → Public**
-
-`./fc.sh k8s-push` prints the five direct links when it finishes. Check it took
-from a shell with no credentials:
+Confirm from a logged-out shell:
 
 ```bash
-docker logout ghcr.io
 docker manifest inspect ghcr.io/<you>/fleetcontroller/ingest-api:<tag>
 ```
 
-A fork must also repoint the registry path: `ghcr.io/ryanfio15` is hardcoded in
-all five base manifests and both overlays' `images:` blocks, and `fc.sh`'s
-`IMAGE_PREFIX` does not reach them.
+Images are tagged `sha-<full-sha>`, matching what continuous integration
+publishes, so a local push and a CI push of the same commit land on the same
+name.
 
-If you skip all of this, `up` no longer lies about it — the rollout check added
-to the `app` stage fails with the pod list and names this as the likely cause
-rather than printing `==> done` over a cluster where nothing runs.
+---
 
 ## What `up` does
 
 | Stage | What happens |
 |---|---|
-| `slice` | 5 VMs at one site, one L3 FABNetv4 network, addresses and a route to `10.128.0.0/10` |
-| `rke2` | server on cp-1, agents on the other four, each with its `tier=` node label and `tls-san` covering the tunnel |
-| `kubeconfig` | fetches cp-1's kubeconfig to `deploy/fabric/kubeconfig` (gitignored) |
-| `deps` | cert-manager, cert-manager-csi-driver, KEDA — via `./fc.sh k8s-deps`, so versions are pinned in one place |
-| `app` | generates the `fleet-db` secret, renders the fabric overlay, applies it, then asserts the `nginx` IngressClass exists and waits for every Deployment and StatefulSet to roll out — a pod that is not `Running` fails the stage with the pod list |
+| `slice` | Five virtual machines at one site, one layer-3 FABNetv4 network, addresses assigned and a route to `10.128.0.0/10` |
+| `rke2` | The server on cp-1, agents on the other four, each with its `tier=` node label and a TLS subject alternative name covering the tunnel |
+| `kubeconfig` | Fetches cp-1's kubeconfig to `deploy/fabric/kubeconfig` (gitignored) |
+| `deps` | cert-manager, the certificate CSI driver and KEDA — via `./fc.sh k8s-deps`, so versions are pinned in one place |
+| `app` | Generates the database Secret, renders the FABRIC overlay, applies it, asserts the `nginx` IngressClass exists, and waits for every Deployment and StatefulSet to roll out. **A pod that is not `Running` fails the stage and prints the pod list.** |
 
-Run one stage at a time with `--only`:
+Run one stage at a time:
 
 ```bash
 python deploy/fabric/fleetctl.py up --only deps,app
 ```
 
-### Node layout
+Valid stage names are `slice`, `rke2`, `kubeconfig`, `deps` and `app`. A typo is
+**refused** rather than silently matching nothing, and the help text lists
+exactly the valid stages.
 
-Matches [plan §10](../../docs/TECHNICAL_PLAN.md) and the PDF's Chapter 2. Edit
-`Config.nodes` in the script to change it.
+### Safety behaviours worth knowing
 
-| Node | `tier` | cores | RAM | disk | gets |
+The script is unusually careful about partial failure, because a half-created
+slice costs real allocation:
+
+| Behaviour | Why |
+|---|---|
+| A failed stage does **not** delete the slice by default | So you can inspect it. `--destroy-on-error` opts in. |
+| `--destroy-on-error` spares a slice this run did not create | It will not delete something you were already using |
+| An interrupted create prints the lease and the destroy command | So an orphan is never silently left behind |
+| An unsubmitted slice is reported as **unconfirmed**, not as live | Claiming it is live when the submission did not land is worse than admitting uncertainty |
+| Creating is refused while a same-named slice is **closing** | A teardown in progress would otherwise collide with the new allocation |
+| Duplicate slices after a create are reported loudly | Two slices with one name is a state nobody wants to discover later |
+| Every remote command has a timeout | A hung installer would otherwise block forever |
+| Join tokens and generated passwords are scrubbed from every message | Including ones that come back from a node |
+
+---
+
+## Node layout
+
+Edit `Config.nodes` in the script to change it.
+
+| Node | `tier` | Cores | RAM | Disk | Runs |
 |---|---|---|---|---|---|
-| cp-1 | `control` | 4 | 8 GB | 50 GB | control plane |
+| cp-1 | `control` | 4 | 8 GB | 50 GB | Control plane |
 | edge-1 | `edge` | 2 | 4 GB | 20 GB | ingest (NodePort 30443) |
-| worker-1 | `pipeline` | 4 | 8 GB | 40 GB | processor, sims, grafana |
+| worker-1 | `pipeline` | 4 | 8 GB | 40 GB | processor, simulators, Grafana |
 | worker-2 | `pipeline` | 4 | 8 GB | 40 GB | ″ |
-| state-1 | `state` | 4 | 10 GB | 100 GB | nats, timescaledb, migrate, pg-backup |
-| | | **18** | **38 GB** | **250 GB** | |
+| state-1 | `state` | 4 | 10 GB | 100 GB | NATS, TimescaleDB, migrate, pg-backup |
+| **Total** | | **18** | **38 GB** | **250 GB** | |
 
-state-1 would rather have 16 GB (plan §10), but **a project without the
-`VM.NoLimitRAM` tag is capped at 10 GB per VM**, and the orchestrator refuses
-the entire slice rather than trimming it — with HTTP 500 "Internal Server
-Error" and the real reason only in the response's `X-Error` header. `check`
-reads your project's tags and fails early naming the tag, so that refusal is
-legible before anything is submitted. Ask a project lead for the tag if you
-want the full sizing; cores and disk are governed by `VM.NoLimitCPU` and
+### ⚠ The 10 GB RAM cap
+
+state-1 would rather have 16 GB, but **a project without the `VM.NoLimitRAM`
+tag is capped at 10 GB per virtual machine** — and the orchestrator **refuses
+the entire slice** rather than trimming it, with an HTTP 500 "Internal Server
+Error" whose real reason appears only in the response's `X-Error` header.
+
+`check` reads your project's tags and fails early **naming the tag**, so that
+refusal is legible before anything is submitted. Ask a project lead for the tag
+if you want the full sizing. Cores and disk are governed by `VM.NoLimitCPU` and
 `VM.NoLimitDisk` separately.
 
-If your project quota is smaller still, trim `Config.nodes` — the tiers are
-what the overlay pins to, not the sizes. `check` reports the request and finds a
-site with capacity before anything is created.
+If your quota is smaller still, trim `Config.nodes` — **the tiers are what the
+overlay pins to, not the sizes.** `check` reports the request and finds a site
+with capacity before anything is created.
+
+---
 
 ## The tunnel
 
-FABRIC has no cloud load balancer, so external entry is NodePort through the
-bastion. The fetched kubeconfig already points at `127.0.0.1:6443`, which is
-what a tunnel wants:
+FABRIC has no cloud load balancer, so external entry is a NodePort reached
+through the bastion host. The fetched kubeconfig already points at
+`127.0.0.1:6443`, which is exactly what a tunnel wants.
+
+**Each hop needs a different key**, and `ssh -i` sets one identity for the whole
+invocation. So the tunnel uses a `ProxyCommand` rather than `-J`, giving each
+hop its own `-i`:
 
 ```bash
-python deploy/fabric/fleetctl.py tunnel     # prints the exact commands
+python deploy/fabric/fleetctl.py tunnel     # prints both commands, filled in
 ```
 
-Leave it running in another terminal. `deps` and `app` need it, which is why
-`up` prints it and waits.
+| Tunnel | Forwards | For |
+|---|---|---|
+| cp-1 | `6443` | `kubectl` |
+| edge-1 | `30080` | The browser: the web interface, the read API, Grafana |
 
-## Afterwards
+Management addresses on FABRIC are **IPv6**, which is why the commands contain
+`[%h]` — without the brackets the inner `ssh` reads the address's last group as
+a port number.
+
+### `ssh-config`: the same thing, written down
+
+Much easier, on every platform:
+
+```bash
+python deploy/fabric/fleetctl.py ssh-config              # writes the bundle's config
+python deploy/fabric/fleetctl.py ssh-config --include    # also updates your own config
+python deploy/fabric/fleetctl.py ssh-config --dry-run    # writes nothing
+```
+
+It verifies both keys first, then writes `Host fleet-<node>` entries. After
+that:
+
+```bash
+ssh -F <bundle>/.ssh/config -N fleet-cp-1
+ssh -F <bundle>/.ssh/config -N fleet-edge-1
+# or simply `ssh -N fleet-cp-1` if you used --include
+```
+
+Everything in the generated block is there for a reason:
+
+| In the block | Reason |
+|---|---|
+| One `Host fleet-<node>` per node, plus `Host fleet-bastion` | Lets each hop use `ProxyJump fleet-bastion` instead of a nested `ProxyCommand`, so each hop brings its own `IdentityFile` and **no command line is quoted anywhere** |
+| `IdentitiesOnly yes` | Otherwise `ssh` walks the agent and every default key first, and can exhaust `MaxAuthTries` before offering the right one — `Too many authentication failures`, for a key that is present and valid |
+| A dedicated `known_hosts.fleetctl` plus `StrictHostKeyChecking accept-new` | A rebuilt slice reuses management addresses with **new host keys**. Against your own `known_hosts` that is `REMOTE HOST IDENTIFICATION HAS CHANGED` — a message about an attack, for something that happens on every `up`. Delete that one file if it ever does complain. |
+| The block is fenced by `# >>> fleetctl ... >>>` markers, at the **top** of the file | Everything outside the markers is preserved, and the previous file is copied to `config.fleetctl.bak`. It goes **first** because SSH configuration is first-value-wins: a `Host *` section above it would override these identity files, and the symptom is `Permission denied (publickey)` against a configuration that reads correctly. |
+| Both files live in the bundle's `.ssh/` | The same tree as the keys. `FLEETCTL_SSH_CONFIG` overrides the location outright; without a locatable bundle the command **stops** rather than quietly falling back to your personal configuration. |
+
+The write is idempotent: a second run reports no change, takes no backup when
+nothing changed, and refuses to write a half-filled entry or to proceed when no
+node has an address yet.
+
+<a id="ssh_quoting"></a>
+
+### Why the inline command is quoted the way it is
+
+This is the single most platform-sensitive part of the project, so the reasoning
+is recorded rather than left to be rediscovered.
+
+| Choice | Reason |
+|---|---|
+| Outer arguments in `"..."` | `cmd.exe` does not treat `'` as a quote character, so single-quoted paths arrive with the quotes still in them. `"` is understood by all five shells involved. |
+| Nested arguments in `'...'` on POSIX, **bare on Windows** | The `ProxyCommand=` value is itself inside `"..."`, so reusing `"` would end it early. On Linux the hop runs through `/bin/sh -c`, which strips the `'`. **Win32 OpenSSH runs it through `cmd.exe`, which does not** — so the quotes reach the inner `ssh` as part of the values and both halves fail at once: `Identity file 'C:/.../fabric-bastion-key' not accessible: No such file or directory` and `remote username contains invalid characters`. Both messages are literally true; **neither mentions quoting.** |
+| A path containing a space, on Windows | **Cannot be expressed inline at all** — there is no nested quoting that survives `cmd.exe` *and* the outer shell. The script says so in a comment and points at `ssh-config`, where quoting is OpenSSH's own job. |
+| `~` expanded and `\` converted to `/` before printing | No shell expands `~` inside quotes. Win32 OpenSSH accepts forward slashes, whereas a backslashed path pasted into Git Bash or WSL has its separators eaten as escapes. |
+
+---
+
+## When a stage is slow or fails
+
+`up` prints a failing command's own output, but **nothing survives a run still
+in flight or one you interrupted** — the installer writes no log of its own.
+
+To read what RKE2 left on the nodes, from a second terminal, while `up` keeps
+going:
+
+```bash
+python deploy/fabric/fleetctl.py logs                      # all five nodes
+python deploy/fabric/fleetctl.py logs --node cp-1 --lines 200
+```
+
+Read-only, mutates nothing, and needs no tunnel — it goes over the bastion the
+way `up` does. Per node it reports:
+
+- the installer's temporary directory — **its size is the download in
+  progress**; unchanged between two runs means a **stalled** transfer, not a
+  slow one;
+- whether the binary landed;
+- what systemd makes of `rke2-server` or `rke2-agent`;
+- that unit's journal, plus the kubelet's log.
+
+### Rough timings
+
+The `rke2` stage takes **15–25 minutes**. Each node downloads the roughly 200 MB
+release tarball separately and the four agents install one at a time, so most of
+that is transfer.
+
+`waiting for the API server` prints **only on success** and has its own
+15-minute ceiling. **Silence there is expected**, not a hang.
+
+---
+
+## Afterwards, and leases
 
 ```bash
 export KUBECONFIG=deploy/fabric/kubeconfig
@@ -198,43 +342,124 @@ export KUBECONFIG=deploy/fabric/kubeconfig
 ./fc.sh k8s-verify        # the Stage 0 exit criterion, on FABRIC
 ```
 
-Grafana: `http://localhost:30080/grafana/d/fc-fleet-overview`
+Grafana: <http://localhost:30080/grafana/d/fc-fleet-overview>
 
-Leases are short relative to a 14-week project. `up` requests 14 days
-explicitly — **FABRIC's own default is 24 hours**, so a slice created without
-asking is reclaimed, VMs and cluster together, the next morning. Change the
-length with `--lease-days`:
+### ⚠ Leases expire, and the default is 24 hours
+
+**FABRIC's own default lease is 24 hours**, so a slice created without asking is
+reclaimed — virtual machines and cluster together — the next morning. `up`
+requests **14 days** explicitly.
 
 ```bash
 python deploy/fabric/fleetctl.py up --lease-days 7
 python deploy/fabric/fleetctl.py renew --days 14   # defaults to --lease-days
-python deploy/fabric/fleetctl.py destroy          # confirms first
+python deploy/fabric/fleetctl.py destroy           # confirms first
 ```
 
-## Two values you do not have to supply
+`renew` refuses to **shorten** a longer lease unless you pass `--force` — a
+guard against turning a comfortable 14-day allocation into a one-day one by
+running the command with a stale argument. Extending a shorter lease is never
+blocked, and an unreadable lease end warns but still renews.
+
+`destroy` confirms first, states plainly that the database is destroyed, and
+removes the kubeconfig — including when there was no slice, so a stale
+kubeconfig cannot linger and point at nothing. A typo in the slice name does
+**not** delete the working kubeconfig.
+
+---
+
+## Two values you do not supply
 
 The Kubernetes overlay needs edge-1's address and the FABNetv4 subnet.
 **`fleetctl.py` reads both back from the live slice** and substitutes them into
 the rendered manifests, leaving `site.yaml` as a committed template.
 
-That is deliberate rather than convenient. Typing edge-1's address by hand is
-how you get a cluster where every pod is Running, every probe is green, and
-every TLS handshake fails — because the address the sims dial is not in the
-server certificate's SANs. Discovering it removes the chance to get it wrong.
+That is deliberate rather than merely convenient. Typing edge-1's address by
+hand is how you get a cluster where **every pod is `Running`, every probe is
+green, and every TLS handshake fails** — because the address the simulators dial
+is not among the server certificate's subject alternative names. Discovering the
+value removes the chance to get it wrong.
+
+The same applies to the image tag, substituted from `git rev-parse HEAD` unless
+`--image-tag` overrides it.
+
+---
 
 ## Secrets
 
-`app` generates the `fleet-db` password with `secrets.token_urlsafe` and creates
-the Secret directly, so it never touches disk. The tradeoff is that the
-manifests are not reproducible from the repository alone. If you want that
-instead, seal it and uncomment the entry in
-[the overlay's kustomization](../k8s/overlays/fabric/kustomization.yaml) — the
-commands are in [that README](../k8s/overlays/fabric/README.md).
+`app` generates the database password with `secrets.token_urlsafe` and creates
+the Secret directly, so **it never touches disk**. Three role passwords are
+generated, all different, and the exporter role deliberately gets none.
+
+An existing complete Secret is left alone; an older incomplete one is
+**completed without touching the superuser password**; a partially completed one
+gains only what it lacks; and an unreadable one is **not patched blind**. Every
+generated password is registered for scrubbing **before** it can reach a process
+argument list.
+
+The trade-off is that the manifests are not reproducible from the repository
+alone. If you want that instead, seal the Secret and uncomment the entry in the
+overlay's kustomization — the commands are in
+[that README](../k8s/overlays/fabric/README.md).
+
+---
 
 ## Deliberate single point of failure
 
 `nats-0` and `timescaledb-0` pin to state-1 with node-local `local-path`
-volumes. Losing that node means restoring from the `pg-backup` CronJob, and
-`destroy` takes the database with it. This is accepted by design — the
-redundancy story is JetStream replay, not database replication (plan §10). Worth
-stating plainly in the write-up rather than letting a reviewer find it.
+volumes. **Losing that node means restoring from the backup CronJob**, and
+`destroy` takes the database with it.
+
+This is accepted by design: the redundancy story is JetStream replay plus the
+nightly backup, **not database replication**. It is worth stating plainly in any
+write-up rather than letting a reviewer find it.
+
+---
+
+## Command reference
+
+| Command | What it does |
+|---|---|
+| `check` | **Read-only.** Verifies credentials, project tags, quota and site capacity. Creates nothing. |
+| `up` | The full provision. Re-runnable. |
+| `up --only STAGES` | Run specific stages: `slice`, `rke2`, `kubeconfig`, `deps`, `app` |
+| `up --lease-days N` | Lease length. Default 14; FABRIC's own default is 1. |
+| `up --image-tag TAG` | Override the image tag |
+| `logs` | Read RKE2 installation state from the nodes |
+| `tunnel` | Print both tunnel commands, filled in |
+| `ssh-config` | Write `Host fleet-*` entries into the bundle's SSH configuration |
+| `renew --days N` | Extend the lease |
+| `destroy` | Delete the slice. Confirms first. |
+
+---
+
+## Gotchas
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `fablib` imports fine then fails mid-provision | The virtual environment was built on the wrong Python | Check `python --version` and `pyvenv.cfg`; rebuild on 3.12 |
+| PowerShell refuses to activate the environment | Execution policy | `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` |
+| HTTP 500 "Internal Server Error" on slice submission | A virtual machine exceeds the 10 GB cap and the whole slice is refused; the reason is only in the `X-Error` header | Run `check` first; request `VM.NoLimitRAM` or trim `Config.nodes` |
+| All five workloads in `ImagePullBackOff` with a 401 | The registry packages are private by default | Make all five public |
+| `Permission denied (publickey,gssapi-keyex,gssapi-with-mic)` before the second hop | The sliver key was offered to the bastion | One `-i` per hop, or use `ssh-config` |
+| `Too many authentication failures` for a valid key | `ssh` offered the agent's keys first | `IdentitiesOnly yes` — `ssh-config` sets it |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED` | A rebuilt slice reused a management address with a new host key | Delete `known_hosts.fleetctl` |
+| `Permission denied (publickey)` against a configuration that reads correctly | A `Host *` section above the block overrides the identity files | The block must be at the **top**; `ssh-config` puts it there |
+| `Identity file '...' not accessible` on Windows | `cmd.exe` passed single quotes through | Use `ssh-config`, or go unquoted |
+| A path with a space cannot be made to work inline | It genuinely cannot | Use `ssh-config` |
+| An IPv6 address is parsed as having a port | Missing `[%h]` | Add the brackets; `tunnel` does |
+| The slice vanishes overnight | FABRIC's default lease is 24 hours | `up` requests 14 days; use `renew` |
+| `./fc.sh k8s-apply` refuses | Deliberate on this overlay — it cannot fill the placeholders | `fleetctl.py up --only app` |
+| Pods `Pending` with no other symptom | A node is missing its tier label | `kubectl get nodes -L tier` |
+| The `rke2` stage seems hung | 15–25 minutes is normal; most of it is transfer | `fleetctl.py logs`; an unchanging temp directory means stalled |
+| `no matches for kind ScaledObject` | KEDA's definitions are not established yet | `deps` waits for them |
+
+---
+
+## Related reading
+
+- [`deploy/k8s/overlays/fabric/README.md`](../k8s/overlays/fabric/README.md) — the manifests this applies, the placeholders and the tier pinning
+- [`deploy/k8s/README.md`](../k8s/README.md) — the verification list and the manifest gotchas
+- [`deploy/README.md`](../README.md) — all three environments compared
+- [`docs/TECHNICAL_PLAN.md`](../../docs/TECHNICAL_PLAN.md) §10 — the node layout and the accepted single point of failure
+- [`tests/README.md`](../../tests/README.md) — `test_fleetctl.py` covers this script extensively
