@@ -53,7 +53,7 @@ The largest module in the repository, covering
 | File | Lines | Tests | Protects |
 |---|---|---|---|
 | `test_monitoring.py` | 988 | 29 | Prometheus scrape configuration and alert rules |
-| `test_k8s_security.py` | 985 | 27 | The security posture of every Kubernetes workload |
+| `test_k8s_security.py` | 1120 | 29 | The security posture of every Kubernetes workload, plus the structural validity a Job or CronJob pod template needs to be accepted at all |
 | `test_data_tier_placement.py` | 846 | 21 | Node placement, the NATS configuration, backup deadlines, database roles |
 | `test_grafana_hardening.py` | 568 | 18 | Dashboard queries and Grafana's own settings |
 | `test_envoy_config.py` | 407 | 23 | The mutual-TLS listener, the admin interface, the protective limits |

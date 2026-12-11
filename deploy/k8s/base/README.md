@@ -295,6 +295,28 @@ be named explicitly as deferred, with a reason.
 | A second processor replica stays `Pending` | A `hostPort` was added | Remove it |
 | Autoscaling silently stops | A CPU request was removed | Restore it |
 | cert-manager reports a missing Secret you can see | A ClusterIssuer reading the wrong namespace | Use namespaced Issuers |
+| `The Job "migrate" is invalid: spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"` | The Job's pod template has no `restartPolicy`. A Job requires `OnFailure` or `Never`; pod templates otherwise default to `Always`, which Jobs reject. | Restore `restartPolicy: OnFailure` in `migrate-job.yaml` |
+| The processor logs `"database not ready, retrying"` and `/readyz` on fleet-api returns 503 `"database unavailable"` — and `kubectl -n fleet get job migrate` says `jobs.batch "migrate" not found` | The Job was rejected when you applied, so it never existed. `db/migrate.sh` never ran, so migration 004's roles still have no password. | Check `kubectl -n fleet get job migrate` **first**. Then re-apply and read the apply's exit code. |
+| `./fc.sh k8s-apply` scrolls about 60 lines of `created` and `configured` and looks fine, but exited 1 | One object failed validation part-way through. Its error scrolls past among the successes. | Check the exit code with `echo $?`, then re-run through `--dry-run=server` to see only the rejection |
+
+### How the three rows above are caught now
+
+The missing `restartPolicy` is caught by the tests. `tests/unit/test_k8s_security.py`
+renders every manifest and asserts that **every** Job and CronJob pod template
+sets `restartPolicy` to `OnFailure` or `Never`, so dropping it again fails in
+continuous integration (CI) instead of at apply time on a real cluster. The
+stronger check — handing the render to the API server itself — is deliberately
+**not** in the automated tests, because it needs a cluster to talk to and CI has
+none. It is still worth one minute by hand before a real apply:
+
+```bash
+kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/kind \
+  | kubectl apply --dry-run=server -f -
+```
+
+Correct output for the Job is the line `job.batch/migrate created (server dry
+run)`. `--dry-run=server` validates and discards: it changes nothing in the
+cluster. Swap `kind` for `fabric` to check the other overlay.
 
 ---
 

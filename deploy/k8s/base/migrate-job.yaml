@@ -50,6 +50,89 @@ spec:
       labels:
         app.kubernetes.io/name: migrate
     spec:
+      # RESTORED. Commit 9312768 ("bring-up: give the least-privilege roles
+      # passwords, loudly") dropped this line; it was present immediately
+      # before that commit, at line 39 of the previous revision of this file.
+      #
+      # A Job's pod template REQUIRES restartPolicy to be `OnFailure` or
+      # `Never`. A bare pod template defaults to `Always`, and the Job
+      # controller rejects `Always`. There is no default that works here, so
+      # the field is mandatory in practice even though pod templates elsewhere
+      # in this directory omit it.
+      #
+      # WITHOUT IT THE API SERVER REJECTS THE WHOLE OBJECT, verbatim:
+      #
+      #     The Job "migrate" is invalid: spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"
+      #
+      # That is a validation failure on this one object, not on the apply, so
+      # `kubectl apply` prints it MID-STREAM among roughly 60 objects it
+      # created successfully and then exits 1. The line scrolls past between
+      # `networkpolicy.networking.k8s.io/web-ui configured` and the end of the
+      # output, so in practice nobody sees it, and the exit code is the only
+      # other signal. The practical result is that the Job SILENTLY DOES NOT
+      # EXIST:
+      #
+      #     $ kubectl -n fleet get job migrate
+      #     Error from server (NotFound): jobs.batch "migrate" not found
+      #
+      # Everything else in the stack comes up, so the cluster looks healthy.
+      #
+      # BLAST RADIUS. Because the Job does not exist, db/migrate.sh never runs.
+      # No migration is applied, and in particular
+      # db/migrations/004_retention_rollup_state_and_roles.sql never creates
+      # `fleet_writer`, `fleet_api` and `grafana_ro` — or, where the schema
+      # predates the regression, those roles keep the NULL passwords that
+      # migration leaves them with (see the long FLEET_WRITER_PASSWORD note
+      # below for why they are NULL in the migration and why this Job is what
+      # sets them). A NULL password cannot authenticate over the pod network,
+      # so EVERY database consumer then fails on authentication with nothing
+      # pointing at the cause:
+      #   - services/stream-processor logs `"database not ready, retrying"`
+      #     with a climbing attempt count and backoff
+      #     (`attempt 35, delay 60.0`), surfacing as PoolTimeout / PoolClosed.
+      #   - services/fleet-api answers `GET /readyz` with 503 and
+      #     `"database unavailable"`.
+      # Both read as "the database is slow", which is the expensive kind of
+      # wrong: the database is fine and the roles have no password.
+      #
+      # THE IRONY, recorded because it is the trap: 9312768 existed purely to
+      # make a stale deploy/k8s/overlays/$K8S_OVERLAY/secret.env fail LOUDLY —
+      # the mechanism described at length in the FLEET_WRITER_PASSWORD comment
+      # further down this file, where db/migrate.sh's set_role_password exits 1
+      # and names every role missing a password. Dropping this line meant the
+      # Job was never admitted at all, so that loud-failure mechanism never got
+      # the chance to run. The change that made failure visible made itself
+      # invisible.
+      #
+      # INVARIANT: `OnFailure`, not `Never`, and it PAIRS WITH
+      # `backoffLimit: 6` on line 46 of this file. `OnFailure` is what makes
+      # those retries happen by restarting the container in place in the same
+      # pod. The FLEET_WRITER_PASSWORD comment below relies on exactly that
+      # wording — it states that the `exit 1` "makes this Job retry to
+      # `backoffLimit: 6` and then report `Failed`". Switching this to `Never`
+      # changes what that sentence means: the Job then creates a FRESH POD per
+      # attempt instead of restarting the container, so the pod names, the
+      # event stream and the logs an operator reads during that failure all
+      # change shape. If you change this value, update that comment in the same
+      # edit.
+      #
+      # DELIBERATELY NOT DONE: adding `kubectl apply --dry-run=server` to
+      # fc.sh's k8s-apply path. It would catch this entire class of structural
+      # invalidity properly — the API server's own validation is the only thing
+      # that knows a Job pod template needs this field. Rejected because it
+      # requires a reachable cluster and therefore cannot run in continuous
+      # integration (CI), which is where the guard has to live to be worth
+      # anything. To adopt it, one of two things would have to be true: a
+      # cluster reachable from CI, or a vendored OpenAPI schema to validate
+      # against offline. Instead the guard added for this is a test over the
+      # rendered manifests in tests/unit/test_k8s_security.py.
+      #
+      # WHY THE EXISTING VERIFICATION MISSED IT: pytest renders these manifests
+      # but does not validate them against the API server's schema, so no test
+      # knew this field was required. The YAML check performed during 9312768
+      # only compared this Job's `env` entries, which is where that commit's
+      # changes were — nothing looked at the pod template's required fields.
+      restartPolicy: OnFailure
       # Legacy Docker-link service variables off: they collide with this
       # project's SERVICE_-prefixed configuration. See ingest.yaml for the
       # failure they caused.
@@ -214,7 +297,7 @@ spec:
             # that CANNOT be bypassed on every path that applies this manifest,
             # including FABRIC via deploy/fabric/fleetctl.py; `assert_env_keys`
             # covers only `./fc.sh up` and `./fc.sh k8s-apply`. Note also that
-            # tests/unit/test_k8s_security.py:828 asserts `optional: true` on
+            # tests/unit/test_k8s_security.py:834 asserts `optional: true` on
             # all three of these keys, so removing it is a test failure as well
             # as a design regression. That test file is out of scope here and
             # must not be edited to accommodate such a change.
