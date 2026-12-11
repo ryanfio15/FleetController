@@ -117,6 +117,39 @@ A test also asserts that **every secret key a manifest reads is one an overlay
 supplies**, so a manifest referencing a key that no overlay provides fails the
 suite rather than producing a pod stuck in `CreateContainerConfigError`.
 
+### The apply now checks this file first
+
+`./fc.sh k8s-apply` reads `secret.env` and checks it for all six keys above
+**before it applies or deletes anything in the cluster**. If a key is missing,
+the command stops there. Nothing is applied, nothing is deleted, and the cluster
+is left exactly as it was.
+
+The error looks like this:
+
+```
+deploy/k8s/overlays/kind/secret.env: missing or empty required key(s): FLEET_API_PASSWORD GRAFANA_RO_PASSWORD
+
+Copy the missing keys and fill in values from:
+    deploy/k8s/overlays/kind/secret.env.example
+```
+
+Three things worth knowing about it:
+
+- **It names every missing key at once.** You are not told about one key, asked
+  to fix it, and then told about the next. One run, one complete list.
+- **An empty value counts as missing.** `FLEET_API_PASSWORD=` is treated exactly
+  the same as no line at all. So is a commented-out line such as
+  `#FLEET_API_PASSWORD=...`. This catches the common case of someone commenting
+  a key out while investigating something else and never putting it back.
+- **It stops before any damage.** The apply normally deletes the old migration
+  Job first, so a check that ran later would have already changed your cluster
+  while refusing to finish the job.
+
+If you searched for the phrase `missing or empty required key(s):` and landed
+here, you are in the right place: copy the named lines from
+`secret.env.example`, fill in your own values, and run `./fc.sh k8s-apply`
+again.
+
 ### Keeping it out of git
 
 `.gitignore` contains:
@@ -156,7 +189,9 @@ CPU and never scales.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `secret.env: no such file` | It is gitignored and must be created | `cp secret.env.example secret.env` |
-| A pod is stuck in `CreateContainerConfigError` | A Secret key a manifest expects is missing | Compare your `secret.env` against the example |
+| A pod is stuck in `CreateContainerConfigError`, with `Error: couldn't find key FLEET_WRITER_PASSWORD in Secret fleet/fleet-db-<hash>` | A Secret key a manifest expects is missing. This hits **four pods at once** — `fleet-api` (both replicas), `grafana` and `processor` — because each of them reads one of the three role passwords and Kubernetes will not start a pod whose environment refers to a key the Secret does not have. Knock-on symptoms follow and look unrelated: an empty Grafana dashboard, and NATS JetStream consumer lag climbing steadily (it reached 459 of 500 in the case this row is written from) because the processor never started. **The misleading part:** the `migrate` Job reported `Completed` throughout, so the one place you would look for an explanation said everything was fine | Add the three role passwords to `secret.env`, copying the lines from `secret.env.example`, then `./fc.sh k8s-apply`. Compare your `secret.env` against the example for anything else missing |
+| `missing or empty required key(s): ...` when you run `./fc.sh k8s-apply` | The check described above found `secret.env` short of a key. This is the guard working: it ran before anything was applied or deleted, so your cluster is untouched | Copy the named keys from `secret.env.example`, fill in values, and run `./fc.sh k8s-apply` again |
+| The `migrate` Job reports `Failed` rather than `Completed` | A role exists in the database but no password was supplied for it. **This is an improvement, not a regression** — the Job used to report `Completed` in this situation, which is what made the four broken pods above so hard to explain. Please do not "fix" it back | `kubectl -n fleet logs job/migrate`. The log names every role that is missing a password, the variable each one comes from, and what to do about it |
 | A password rotation seems to have no effect | Rare here — the name hash forces a roll | Confirm `disableNameSuffixHash` is `false` |
 | An image change has no effect | A rebuilt `dev` image was not loaded into the nodes | Use `./fc.sh k8s-up`, which loads it |
 | The autoscaler shows unknown CPU | `metrics-server` is not installed | `./fc.sh k8s-deps` |

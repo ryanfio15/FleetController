@@ -292,7 +292,7 @@ DO $$
 DECLARE
     r TEXT;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['fleet_writer', 'grafana_ro', 'fleet_exporter'] LOOP
+    FOREACH r IN ARRAY ARRAY['fleet_writer', 'fleet_api', 'grafana_ro', 'fleet_exporter'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
             EXECUTE format('CREATE ROLE %I LOGIN', r);
         END IF;
@@ -320,6 +320,60 @@ GRANT SELECT, INSERT, UPDATE ON rollup_state TO fleet_writer;
 -- sequence.
 GRANT USAGE, SELECT ON SEQUENCE trips_trip_id_seq   TO fleet_writer;
 GRANT USAGE, SELECT ON SEQUENCE alerts_alert_id_seq TO fleet_writer;
+
+-- A-127, fleet-api. A fourth role, because none of the other three fits the
+-- read path: `grafana_ro` is read-only so it cannot serve
+-- POST /alerts/{id}/ack, and `fleet_writer` can INSERT into `readings`, which
+-- an API reachable from a browser must never be able to do. The original
+-- finding recorded fleet-api as out of scope on the grounds that §5.3's RLS
+-- hazard is owned elsewhere; that is still true of the *owner* question, but
+-- it left this consumer with no role to move to at all.
+--
+-- Exactly SELECT on the five tables the queries read, plus UPDATE on `alerts`
+-- for the ack. No INSERT anywhere, no sequences, and nothing on `rollup_state`
+-- — the read path has no business in the rollup's bookkeeping.
+--
+-- This does not close §6.6: the scope predicate in queries.py is still the only
+-- thing enforcing per-owner visibility, because this role is not the table
+-- owner but there are no RLS policies for it to be subject to either. What it
+-- does close is "an SQL injection in the read path can write telemetry".
+GRANT SELECT ON vehicles, readings, trips, alerts, dtc_events TO fleet_api;
+GRANT UPDATE ON alerts TO fleet_api;
+
+-- A2's step 5, the trap that bites six months later. Table-level GRANTs apply
+-- only to tables that exist *now*, so a 005 adding a table the processor
+-- writes would fail at runtime with `permission denied` and nothing would have
+-- warned. Default privileges attach to tables created later by this owner.
+--
+-- Note what is deliberately absent: DELETE and TRUNCATE. The property A-127
+-- actually protects — that the component downstream of untrusted device input
+-- cannot destroy data — therefore holds for future tables too, not just the
+-- five that exist today. The narrower per-table grants above remain the source
+-- of truth for those five; a future migration adding a table the processor
+-- must *not* write should REVOKE explicitly rather than rely on silence.
+--
+-- `current_user` rather than a literal `fleet`: default privileges are keyed to
+-- the granting role, and this migration runs as POSTGRES_USER, which is not
+-- guaranteed to be named `fleet`. Getting that wrong fails silently — the
+-- statement succeeds and simply never applies.
+--
+-- `grafana_ro` needs nothing here: `pg_read_all_data` is a role attribute, not
+-- a grant, so it covers future tables automatically.
+DO $$
+BEGIN
+    EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public '
+        'GRANT SELECT, INSERT, UPDATE ON TABLES TO fleet_writer',
+        current_user);
+    EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public '
+        'GRANT USAGE, SELECT ON SEQUENCES TO fleet_writer',
+        current_user);
+    EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public '
+        'GRANT SELECT ON TABLES TO fleet_api',
+        current_user);
+END $$;
 
 -- grafana_ro — the Grafana datasource, which today authenticates as the
 -- superuser and table owner, which is what turns anonymous-Admin Grafana into

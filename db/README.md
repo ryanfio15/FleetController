@@ -44,8 +44,22 @@ Two reasons, both about having **one** migration path rather than two:
 3. For each file in migrations/*.sql, in filename order:
      - if its name is already recorded as applied, skip it;
      - otherwise apply it with ON_ERROR_STOP=1, then record it.
-4. Exit 0. Any SQL error exits non-zero and stops the whole run.
+4. Give each least-privilege database role its password:
+     - ask the database whether the role exists yet;
+     - if it does not exist, skip it quietly (migration 004 creates the
+       roles, so an absent role just means 004 has not run);
+     - if it exists and a password was supplied, set it;
+     - if it exists and NO password was supplied, report it and remember it.
+5. Exit 0 — unless step 4 found a role with no password, in which case exit
+   non-zero after trying all of them, so one run tells you about every one.
+   Any SQL error also exits non-zero and stops the whole run.
 ```
+
+A note on step 4. The three application roles (`fleet_writer`, `fleet_api` and
+`grafana_ro`) are created by migration 004 with no password at all. A migration
+file is committed to version control, so it cannot contain a password. The
+passwords therefore arrive as environment variables and are applied here, at
+bring-up.
 
 Key properties:
 
@@ -53,6 +67,16 @@ Key properties:
   it can be a Compose service that runs on every `up`.
 - **Fails loudly.** `ON_ERROR_STOP=1` means a mistake halts the migration rather
   than leaving the schema half-applied with a zero exit code.
+- **Will not claim success while a role is unusable.** If a role exists but no
+  password was supplied for it, the script says so by name and the run fails.
+  This matters more than it sounds. A migration that reports success while
+  leaving a role nobody can log in as is worse than one that simply fails: the
+  services that need that role then break somewhere else entirely, and the one
+  place you would look for the cause — the migration's own output — tells you
+  everything went fine. The script used to behave that way. It no longer does.
+- **Reports every problem in one run.** If two roles are missing passwords, you
+  are told about both the first time. You do not fix one, re-run, and discover
+  the next.
 - **Ordered by filename.** The numeric prefixes are load-bearing. A new
   migration must sort after every existing one.
 - **Waits, rather than assuming.** The 60-second readiness loop exists because
@@ -67,10 +91,34 @@ Key properties:
 | `POSTGRES_PASSWORD` | yes | That user's password |
 | `POSTGRES_DB` | yes | Database to apply migrations to |
 | `PGHOST` | no, defaults to `timescaledb` | Database host |
+| `FLEET_WRITER_PASSWORD` | see below | Password to set on the `fleet_writer` role, which the stream processor uses |
+| `GRAFANA_RO_PASSWORD` | see below | Password to set on the `grafana_ro` role, which the Grafana dashboards use |
+| `FLEET_API_PASSWORD` | see below, and only in Kubernetes | Password to set on the `fleet_api` role, which the fleet API uses in the cluster |
 
-The three required variables use shell parameter expansion that aborts if unset,
+The first three variables use shell parameter expansion that aborts if unset,
 so a missing password is an immediate, named failure rather than a confusing
 authentication error later.
+
+**Why the three role passwords say "see below" instead of yes or no.** Whether
+they are required depends on how far the migrations have got:
+
+- **Before migration 004 has run**, the roles do not exist. The script skips any
+  role it cannot find, so leaving these variables unset is harmless. This is
+  what a brand-new, empty database looks like on its very first run.
+- **Once migration 004 has run**, the roles do exist, and from that point a
+  missing value is a failure. The run stops and names the role.
+
+In practice this means: set them. The only time they can be absent is the first
+moment of a fresh database, and the same `up` that creates the roles will want
+them immediately afterwards.
+
+**`FLEET_API_PASSWORD` is set in Kubernetes but not under Docker Compose, and
+that is deliberate.** In the cluster, the fleet API service connects as the
+restricted `fleet_api` role, so it needs that role's password. Under Compose it
+connects as the database superuser instead, so there is no `fleet_api` password
+for it to use and the variable is not needed. This is why the local `.env` file
+needs five database keys while the cluster's `secret.env` needs six. It is a
+real difference between the two environments, not an oversight in either file.
 
 ---
 
@@ -224,6 +272,9 @@ To genuinely raise the fleet size, add a migration that seeds more vehicles.
 | `relation "readings" does not exist` from the consumer | The migration Job has not finished | This is retried, not fatal, by design. Check `kubectl -n fleet logs job/migrate` |
 | `foreign key violation` on insert | A reading arrived for a vehicle with no row — usually a fleet scaled past 50 | Keep the fleet at or below 50, or seed more vehicles |
 | Disk filling rapidly | Retention or compression policies did not apply | Verify migration 004 ran; check `timescaledb_information.jobs` |
+| `migrate: FAILED -- these roles exist with no password: ...` | The roles exist, but the file holding their passwords does not have a value for them | Add the named keys and run again. Locally: add them to `.env`, copying the lines from `.env.example`, then `./fc.sh up`. In the cluster: add them to `deploy/k8s/overlays/kind/secret.env`, copying the lines from `secret.env.example`, then `./fc.sh k8s-apply`. The message names every role that is missing one, so you can fix them all at once |
+| `missing or empty required key(s): ...` from `./fc.sh up` or `./fc.sh k8s-apply` | Not the migration at all — this is an earlier check. The environment file is missing one or more keys, so the command refuses to start before anything is built or applied | Copy the missing lines from the matching example file: `.env` from `.env.example`, or `deploy/k8s/overlays/kind/secret.env` from `secret.env.example`. Note that an empty value (`FLEET_WRITER_PASSWORD=`) and a commented-out line (`#FLEET_WRITER_PASSWORD=...`) both count as missing |
+| Four pods stuck in `CreateContainerConfigError` with `couldn't find key FLEET_WRITER_PASSWORD in Secret fleet/fleet-db-<hash>`, **while `kubectl -n fleet get jobs` shows `migrate` as `Completed`** | Three keys are absent from `secret.env`. The pods that need them are never allowed to start. The `Completed` is the misleading part, and it is the reason this was hard to diagnose: the migration used to report success in exactly this situation | Add `FLEET_WRITER_PASSWORD`, `FLEET_API_PASSWORD` and `GRAFANA_RO_PASSWORD` to `deploy/k8s/overlays/kind/secret.env` and re-apply. If you are seeing `Completed` next to broken pods, you are looking at a deployment from before this was fixed — the Job now reports `Failed` instead, and `kubectl -n fleet logs job/migrate` names the roles |
 
 ---
 

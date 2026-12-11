@@ -104,7 +104,7 @@ This suite is unusual in what it covers, and it is worth knowing why.
 | **The Kubernetes manifests** | `test_k8s_security.py`, `test_data_tier_placement.py` | Every workload is hardened or explicitly deferred; node placement is sane |
 | **Monitoring** | `test_monitoring.py` | Every metric an alert names is one a service exports |
 | **Grafana dashboards** | `test_grafana_hardening.py` | Every panel carries an owner predicate; none queries raw readings |
-| **Shell scripts** | `test_fc_sh.py`, `test_make_ca.py` | The guards in `fc.sh` and the certificate script actually guard |
+| **Shell scripts** | `test_fc_sh.py`, `test_migrate_sh.py`, `test_make_ca.py` | The guards in `fc.sh` and the certificate script actually guard; and the database migration script refuses to report success when a role password is missing |
 | **FABRIC provisioning** | `test_fleetctl.py` | Around 200 tests: leases, teardown safety, secret scrubbing, SSH quoting |
 | Logging | `test_logging.py` | A disabled access log stays disabled; calling setup twice is safe |
 
@@ -132,7 +132,7 @@ tests/
   unit/
     conftest.py           import_service(), which loads a service's app package
     processor_stubs.py     shared fakes for the consumer tests
-    test_*.py              22 test modules
+    test_*.py              21 test modules
 ```
 
 There is no `tests/integration/` yet. The tests that will live there are

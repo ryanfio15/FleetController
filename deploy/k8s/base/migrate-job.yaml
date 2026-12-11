@@ -9,6 +9,11 @@
 #  * wait for the database via an initContainer. migrate.sh already polls
 #    pg_isready for 60s, and the processor opens its pool with wait=True. The
 #    ordering is handled where it belongs, by the things that need it.
+#    (One caveat found since, A-128: the processor's wait is
+#    `timeout=60` and *exits* when it expires, and on FABRIC the timescaledb
+#    image pull plus initdb routinely takes longer than a minute — so the
+#    claim holds for this Job and not yet for the processor. The fix is in
+#    that service's code, not in another initContainer; see processor.yaml.)
 #  * set PGHOST. The script defaults to `timescaledb`, which is exactly what
 #    the Service is called. Relying on the default is the proof that the script
 #    needs no per-environment configuration.
@@ -17,6 +22,19 @@
 # migration is added fails with "field is immutable", because the generated
 # ConfigMap's name hash moved but the Job's name did not. `./fc.sh k8s-apply`
 # deletes this Job before applying for that reason.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: migrate
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: migrate
+# B-206. See the long note in ingest.yaml. This one is the sharpest case: the
+# Job executes arbitrary SQL from a ConfigMap as the database superuser, and it
+# was also being handed an API token it has no use for.
+automountServiceAccountToken: false
+
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -36,7 +54,26 @@ spec:
       # project's SERVICE_-prefixed configuration. See ingest.yaml for the
       # failure they caused.
       enableServiceLinks: false
-      restartPolicy: OnFailure
+      serviceAccountName: migrate
+      automountServiceAccountToken: false
+      # B-205/B-222. This Job overrides the timescaledb entrypoint's argv with
+      # `sh`, and that image's entrypoint only re-execs through gosu when the
+      # first argument is `postgres` — so the privilege drop everything else in
+      # that image relies on never happened here, and the Job ran as uid 0 with
+      # full default capabilities while executing arbitrary SQL from a
+      # ConfigMap.
+      #
+      # uid/gid 70 is the image's own `postgres` user. Verified in a throwaway
+      # container: as 70:70, `id` → uid=70(postgres) gid=70(postgres) and psql,
+      # pg_isready and pg_dump all run (PostgreSQL 16.6). migrate.sh writes no
+      # files, and the /migrations ConfigMap mounts 0644, so nothing in this
+      # Job needs a privilege.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: migrate
           # The database image, because it is the one that ships psql and
@@ -53,12 +90,168 @@ spec:
             - name: POSTGRES_DB
               valueFrom:
                 secretKeyRef: { name: fleet-db, key: POSTGRES_DB }
+            # ---------------------------------------------------------------
+            # The bring-up half of the least-privilege roles (A-127, and the
+            # roles B-201/B-211 need). Migration 004 creates `fleet_writer`,
+            # `fleet_api`, `grafana_ro` and `fleet_exporter` with a NULL
+            # password, because a migration is checked into git and a password
+            # in it is a committed secret. A NULL password authenticates over
+            # the local socket and loopback only (the timescaledb image's
+            # pg_hba.conf has `trust` for both and `scram-sha-256` for
+            # everything else), so the three roles reached over the pod network
+            # need a real one set at bring-up.
+            #
+            # This Job is where that belongs — it already holds superuser
+            # credentials and runs the same db/migrate.sh, byte for byte, that
+            # Compose runs, so there stays one migration path rather than two.
+            # `set_role_password()` in that script is the implementation.
+            #
+            # **If you add a fourth role, copy the form from there and not from
+            # memory.** The value must be interpolated by *psql* (`-v pw="$…"`
+            # with `:'pw'`), never spliced into a SQL literal by the shell —
+            # that is A-123 on a password, where a value containing a single
+            # quote breaks the run at best and closes the literal and executes
+            # the remainder at worst. But psql only interpolates input it
+            # actually lexes, which means **stdin or `-f`, not `-c`**: a `-c`
+            # string is handed to the server unparsed, so `:'pw'` arrives
+            # literally and the server answers
+            #
+            #     ERROR:  syntax error at or near ":"
+            #
+            # migrate.sh therefore uses a *quoted* heredoc (`<<'SQL'`), so the
+            # shell expands nothing in the body and psql does the substituting.
+            # This is not a style note: with `-c` the script logs an error per
+            # role, skips both, and **still exits 0**, so the migration looks
+            # like it worked and the processor crash-loops on auth instead.
+            # F2 measured both forms, and verified the working one end to end
+            # with passwords containing `'`, `;`, `--`, `$` and `"`.
+            #
+            # `optional: true` on all three, deliberately — but NOT for the
+            # reason this comment used to give. The fuller treatment is the
+            # role-passwords section of db/migrate.sh (around lines 55-105);
+            # this is the same story, stated where the `optional: true` lines
+            # actually are.
+            #
+            # STILL TRUE, and why the tolerance stays: an operator's gitignored
+            # secret.env can predate these keys, and a REQUIRED secretKeyRef
+            # for a key the Secret does not have means the pod is never
+            # admitted. For this Job that is a CreateContainerConfigError on
+            # the one workload the whole stack waits for — under Compose the
+            # processor (deploy/compose/docker-compose.yml:141) and fleet-api
+            # (:224) both gate on
+            # `migrate: {condition: service_completed_successfully}`. Keeping
+            # this Job ADMISSIBLE is the deliberate part.
+            #
+            # WAS FALSE, and this is the headline defect that this change
+            # fixes. The old text claimed the only cost of a stale secret.env
+            # was "that one consumer cannot authenticate — loud and local".
+            # That outcome can never occur, because the three consumers
+            # reference the SAME Secret keys as REQUIRED secretKeyRefs with no
+            # `optional` at all:
+            #     deploy/k8s/base/processor.yaml:121-123   FLEET_WRITER_PASSWORD
+            #     deploy/k8s/base/fleet-api.yaml:88-90     FLEET_API_PASSWORD
+            #     deploy/k8s/base/grafana.yaml:176-178     GRAFANA_RO_PASSWORD
+            # A pod whose env refers to a key the Secret does not have never
+            # starts, so it never opens a connection and never fails an
+            # authentication. There was no auth failure available to be "loud
+            # and local". The prediction was unreachable by construction.
+            #
+            # WHAT WAS ACTUALLY OBSERVED, on a kind cluster whose secret.env
+            # predated the three keys: fleet-api x2, grafana and processor —
+            # four pods — all sat in CreateContainerConfigError with
+            #
+            #     Error: couldn't find key FLEET_WRITER_PASSWORD in Secret
+            #     fleet/fleet-db-gchbhcb4ch
+            #
+            # while THIS Job reported `Completed`, and JetStream lag climbed to
+            # 459/500 because the processor never started. The tolerance bought
+            # nothing and cost the one signal that would have explained the
+            # other four failures.
+            #
+            # WHAT CHANGED. db/migrate.sh's set_role_password now probes
+            # pg_roles BEFORE looking at the password, and distinguishes two
+            # cases that used to be one:
+            #   - role ABSENT -> still skipped. Migration
+            #     004_retention_rollup_state_and_roles.sql is what creates
+            #     these roles, so an absent role means 004 has not run; failing
+            #     there would blame the Secret for a migration problem and make
+            #     the password check depend on migration ordering.
+            #   - role EXISTS and no password supplied -> now a FAILURE. Every
+            #     such role is recorded and the script exits 1 after attempting
+            #     all three, so one run names every one of them rather than
+            #     stopping at the first.
+            # So this Job is still not the thing that blocks at ADMISSION on a
+            # stale secret.env: it is admitted, it runs, and it then FAILS on
+            # the real condition instead of reporting success. That is what the
+            # tolerance was always supposed to make safe.
+            #
+            # That `exit 1` makes this Job retry to `backoffLimit: 6` (line 46
+            # of this file) and then report `Failed`, which is visible in
+            # `./fc.sh k8s-status`. Every retry fails identically, which is
+            # CORRECT: a key missing from the Secret is not transient, and a
+            # Job that eventually retried into success would be back to hiding
+            # the problem.
+            #
+            # THE EARLIER LAYER. fc.sh's `assert_env_keys` now refuses
+            # `./fc.sh k8s-apply` outright when
+            # deploy/k8s/overlays/$K8S_OVERLAY/secret.env is short of any of
+            # the six keys, naming every missing key and the file before
+            # anything is applied or deleted. Reaching this Job's failure at
+            # all therefore means that guard was bypassed: a hand-run
+            # `kubectl apply -k`, or the FABRIC path, which seals its keys with
+            # kubeseal and is applied by deploy/fabric/fleetctl.py. That file
+            # is untouched by this change, has no preflight of its own, and is
+            # filed as a finding.
+            #
+            # DELIBERATELY NOT DONE: removing `optional: true`. The option was
+            # considered and rejected. Rejected because of the "STILL TRUE"
+            # paragraph above: it converts a stale secret.env into a Job that
+            # never runs at all, which is a worse and more confusing failure
+            # than a Job that runs and fails with a message naming the role,
+            # the variable and the fix — and it strands the whole stack behind
+            # `service_completed_successfully` with nothing in any log
+            # explaining why. To adopt it, there would have to be a preflight
+            # that CANNOT be bypassed on every path that applies this manifest,
+            # including FABRIC via deploy/fabric/fleetctl.py; `assert_env_keys`
+            # covers only `./fc.sh up` and `./fc.sh k8s-apply`. Note also that
+            # tests/unit/test_k8s_security.py:828 asserts `optional: true` on
+            # all three of these keys, so removing it is a test failure as well
+            # as a design regression. That test file is out of scope here and
+            # must not be edited to accommodate such a change.
+            #
+            # fleet_exporter deliberately gets no key: the postgres-exporter
+            # sidecar connects over 127.0.0.1 inside the timescaledb pod, where
+            # `trust` applies.
+            - name: FLEET_WRITER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-db
+                  key: FLEET_WRITER_PASSWORD
+                  optional: true
+            - name: FLEET_API_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-db
+                  key: FLEET_API_PASSWORD
+                  optional: true
+            - name: GRAFANA_RO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-db
+                  key: GRAFANA_RO_PASSWORD
+                  optional: true
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
               memory: 256Mi
+          # B-205/B-222. Dropping ALL is safe for the same reason uid 70 is:
+          # psql needs no capability. seccompProfile is set at pod level above.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: migrations
               mountPath: /migrations

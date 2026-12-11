@@ -1,7 +1,7 @@
 # `tests/unit/` — the test modules
 
-Twenty test modules plus two support files. Every module is named for what it
-protects rather than for the kind of test it contains.
+Twenty-one test modules plus two support files. Every module is named for what
+it protects rather than for the kind of test it contains.
 
 Parent: [`tests/README.md`](../README.md)
 
@@ -94,16 +94,51 @@ non-200. A test checking only for a non-200 would pass against a listener with
 
 | File | Lines | Tests | Protects |
 |---|---|---|---|
-| `test_fc_sh.py` | 246 | 20 | `fc.sh`'s exit-criterion check and its argument guards |
+| `test_fc_sh.py` | 537 | 42 | `fc.sh`'s exit-criterion check, its argument guards, and the env-file preflight that stops a stack starting without its database role passwords |
+| `test_migrate_sh.py` | 435 | 9 | `db/migrate.sh`'s role passwords: a role that does not exist yet is skipped, but a role that exists with no password supplied now fails the migration |
 | `test_make_ca.py` | 134 | 5 | The certificate script's argument guard and file permissions |
 
-Both shell out to `bash`, resolved with `shutil.which("bash")`. **On Windows,
-put Git's `usr/bin` first on `PATH`** — otherwise WSL's launcher is selected and
-these two files produce around 40 confusing failures. See
-[`tests/README.md`](../README.md).
+`test_fc_sh.py` and `test_make_ca.py` shell out to `bash`, resolved with
+`shutil.which("bash")`. **On Windows, put Git's `usr/bin` first on `PATH`** —
+otherwise WSL's launcher is selected and these two files produce around 40
+confusing failures. See [`tests/README.md`](../README.md).
 
 Note that both files **skip** when `bash` is absent, but do **not** guard
 against the *wrong* `bash` being present. That is a known rough edge.
+
+### How `test_migrate_sh.py` tests a database script without a database
+
+`db/migrate.sh` normally talks to PostgreSQL. A test that needed a real database
+running would be a test that *skips* on most machines, and a skipped test proves
+nothing — so this module fakes the database instead.
+
+It works like this:
+
+1. The script is copied into a temporary directory, and the copy is what runs.
+   The test checks the copy is byte-for-byte identical to the original first, so
+   it really is testing the script that ships. Nothing the script does can reach
+   a real database or your own `.env` file.
+2. Two tiny fake programs, named `psql` and `pg_isready`, are written into
+   another temporary directory, and that directory is placed first on `PATH`.
+   The script looks programs up on `PATH`, so it finds the fakes.
+3. The fake `psql` answers only two questions: *does this role exist?* (the test
+   decides, through an environment variable) and *was a password actually set?*
+   (it writes a line to a log file the test then reads). It understands nothing
+   else about SQL, on purpose.
+
+That is enough to prove the behaviour that matters, which is pure decision
+logic: which branch the script takes, what it prints, and whether it exits with
+success or failure.
+
+The module runs the script with `sh`, not `bash`, because `db/migrate.sh`
+declares `#!/usr/bin/env sh` and is launched with `sh` in both Docker Compose
+and Kubernetes. Running it with `bash` here would let a bash-only piece of
+syntax pass the tests and then break inside the container, which is the single
+most likely mistake for a future change to make.
+
+**If you extend the fake `psql`, say what you added and why in a comment.** It
+deliberately models almost nothing. Widening it quietly would make these tests
+look stronger than they are.
 
 ### Needs a database
 

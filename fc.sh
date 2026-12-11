@@ -217,6 +217,169 @@ assert_exit_criterion() {
     return 0
 }
 
+# --- env-file preflight ----------------------------------------------------
+# WARNING TO ANYONE INSERTING LINES INTO THIS FILE. Several comments below cite
+# fc.sh's OWN line numbers. The anchors they point at are the `.env` copy block,
+# the `set -a; . ./.env; set +a` source line, and the fabric refusal inside the
+# `k8s-apply` arm — all of which sit below this block, so inserting anything
+# here shifts every one of them. A stale citation is invisible: the number still
+# resolves to a real line, just the wrong one, so nothing errors and no test
+# fails. This already happened twice while writing this change. AFTER INSERTING,
+# re-verify every `fc.sh:NNN` citation in this file (`grep -n 'fc.sh:[0-9]' fc.sh`
+# finds them) and print each cited line to confirm it still says what the comment
+# claims.
+#
+# assert_env_keys <file> <key>...
+# Returns 0 when every named key is present in <file> with a non-empty value,
+# 1 otherwise, naming EVERY offending key in one pass. Diagnostics go to
+# stderr; success is silent (k8s-apply and up are already chatty, and a guard
+# that prints on the happy path trains people to stop reading it).
+#
+# It `return`s and never `exit`s, mirroring assert_exit_criterion above
+# (fc.sh:185) so the caller owns the exit and so the function is testable by
+# sourcing — see the BASH_SOURCE guard below and tests/unit/test_fc_sh.py.
+#
+# THE FAILURE MODE THIS PREVENTS, concretely.
+#   Three Postgres role passwords -- FLEET_WRITER_PASSWORD, FLEET_API_PASSWORD,
+#   GRAFANA_RO_PASSWORD -- can be entirely absent from an env file while every
+#   layer reports success:
+#     1. deploy/k8s/base/migrate-job.yaml:225-242 reads all three via
+#        secretKeyRef with `optional: true`, so a missing key is not an error
+#        at pod admission for the Job.
+#     2. HISTORICAL -- this is the hole, and it is why this guard exists; it is
+#        NOT how db/migrate.sh behaves now. set_role_password used to treat
+#        unset/empty as "skip", log "migrate: no password supplied for <role>,
+#        leaving it unset", and return 0. The script exited 0, so the Job
+#        reported `Completed`.
+#        AS OF THIS CHANGE: db/migrate.sh probes for the role first and fails
+#        on exactly that condition -- role exists, no password supplied -- after
+#        attempting all three roles, so one run names every one of them and the
+#        Job goes `Failed` instead of `Completed`.
+#     3. The three consumers reference the SAME keys as REQUIRED secretKeyRefs
+#        (no `optional`): deploy/k8s/base/processor.yaml:121-123,
+#        deploy/k8s/base/fleet-api.yaml:88-90,
+#        deploy/k8s/base/grafana.yaml:176-178.
+#   Observed live on a kind cluster: fleet-api x2, grafana and processor all
+#   sat in CreateContainerConfigError with
+#       Error: couldn't find key FLEET_WRITER_PASSWORD in Secret
+#       fleet/fleet-db-gchbhcb4ch
+#   while the migrate Job reported success, and JetStream lag climbed to
+#   459/500 because the processor never started. The only layer that could
+#   have named the root cause -- migrate.sh -- is the one that stayed quiet.
+#   This guard is the layer that refuses the apply before any of that happens.
+#
+# WHY fc.sh:391-394 IS NOT ENOUGH.
+#   That block copies .env.example to .env only when .env is ABSENT. It never
+#   reconciles an existing .env against the example, so a .env created before a
+#   key was added to .env.example stays silently short of that key forever.
+#   That is exactly how the local Compose stack ends up running with no
+#   fleet_writer and no grafana_ro password: the file exists, so nothing looks
+#   wrong. The guard must therefore check keys, not file existence.
+#
+# WHY EMPTY AND UNSET ARE IDENTICAL HERE.
+#   db/migrate.sh's set_role_password branches on `[ -z "$pw" ]`, which cannot
+#   distinguish `KEY=` from an unset KEY. Treating them differently here would
+#   let `KEY=` pass this guard and then be skipped downstream -- reintroducing
+#   the silent path this function exists to close. If migrate.sh ever starts
+#   accepting the empty string as a real password, this must change with it.
+#
+# WHY THE FILE IS GREPPED AND NEVER SOURCED.
+#   Sourcing an operator's env file to validate it would execute whatever is in
+#   it, and `set -a; . ./.env; set +a` at fc.sh:395 is already a documented trap:
+#   CLAUDE.md's quick reference records that `./fc.sh test` exports
+#   INGEST_ALLOW_INSECURE_IDENTITY=true into pytest and fails three identity
+#   tests. A validator that inherits that behaviour would be worse than no
+#   validator. Pure text matching also means the guard works on a file that
+#   would not even parse as shell.
+#
+# INVARIANT: the remediation pointer is "<file>.example".
+#   True for both call sites: .env -> .env.example, and
+#   deploy/k8s/overlays/kind/secret.env -> .../secret.env.example. A THIRD call
+#   site whose example file is named differently must not use this function
+#   unchanged -- it would print a path that does not exist. Check this before
+#   adding a caller.
+#
+# MATCHING RULES (pinned by tests/unit/test_fc_sh.py):
+#   KEY=value      present   (leading whitespace tolerated)
+#   KEY=           MISSING   (empty == unset, see above)
+#   #KEY=value     MISSING   -- a commented-out line does not count. This is
+#                 the real-world case: an operator comments a key out while
+#                 debugging and the stack then runs without that role password.
+#   KEY=value<CR>  present; a lone CR after `=` is [:space:] and so reads as
+#                 empty, which is the right answer for a CRLF file.
+#   Keys are assumed to be plain environment-variable names ([A-Z0-9_]); they
+#   are interpolated into an ERE and are NOT escaped.
+#
+# ERROR TEXT IS LOAD-BEARING. The phrase `missing or empty required key(s):` is
+# pinned by tests/unit/test_fc_sh.py and quoted verbatim by db/README.md,
+# deploy/README.md, deploy/k8s/overlays/kind/README.md and
+# deploy/k8s/overlays/kind/secret.env.example, so that an operator who pastes
+# the error into a search finds the explanation. Do not reword it. The
+# missing-file case prints `<file>: no such file` AND the same summary line, so
+# one searchable phrase covers both cases.
+#
+# DELIBERATELY NOT DONE:
+#   - No value validation. Presence and non-emptiness only. Length, entropy and
+#     "is this actually the password the database has" are out of reach from
+#     here, and a guard that guesses at value quality would produce false
+#     failures on legitimate files.
+#   - It never writes to the operator's env file. Auto-appending a generated
+#     password would mean this script mints credentials, and the human's .env
+#     and deploy/k8s/overlays/kind/secret.env are gitignored operator-owned
+#     files; silently editing them would be worse than failing loudly.
+#   - It does NOT cover the FABRIC overlay. deploy/k8s/overlays/fabric seals its
+#     keys with kubeseal, and k8s-apply refuses the fabric overlay outright at
+#     fc.sh:799-814, so there is no call site for this check on that path. The
+#     fabric path therefore KEEPS the silent skip described above. The
+#     equivalent check would have to live in deploy/fabric/fleetctl.py, which
+#     this change does not touch at all; it is filed as a finding instead.
+assert_env_keys() {
+    local file="$1"; shift
+    local example="$file.example"
+    local key missing=() failed=0
+
+    if [[ ! -f "$file" ]]; then
+        # Still enumerate every requested key rather than stopping at the
+        # missing file: the operator's next action is to create the file WITH
+        # those keys, and a bare "no such file" does not tell them which.
+        echo "$file: no such file" >&2
+        failed=1
+        missing=("$@")
+    else
+        for key in "$@"; do
+            # ^[[:space:]]*KEY=[[:space:]]*[^[:space:]] -- anchored so a
+            # commented-out `#KEY=` cannot match, and requiring one
+            # non-whitespace character after `=` so `KEY=` counts as missing.
+            if ! grep -Eq "^[[:space:]]*$key=[[:space:]]*[^[:space:]]" -- "$file"; then
+                missing+=("$key")
+                failed=1
+            fi
+        done
+    fi
+
+    if (( failed )); then
+        # One line, keys space separated, in the order the caller passed them.
+        echo "$file: missing or empty required key(s): ${missing[*]}" >&2
+        echo >&2
+        echo "Copy the missing keys and fill in values from:" >&2
+        echo "    $example" >&2
+        echo >&2
+        echo "What this guard is saving you from:" >&2
+        echo "db/migrate.sh now FAILS on this rather than skipping it, so the" >&2
+        echo "migrate Job retries to backoffLimit: 6 and reports Failed, and" >&2
+        echo "every consumer that references these keys as a REQUIRED" >&2
+        echo "secretKeyRef -- deploy/k8s/base/processor.yaml:121-123," >&2
+        echo "deploy/k8s/base/fleet-api.yaml:88-90," >&2
+        echo "deploy/k8s/base/grafana.yaml:176-178 -- never starts, going" >&2
+        echo "CreateContainerConfigError with \"couldn't find key" >&2
+        echo "FLEET_WRITER_PASSWORD in Secret fleet/fleet-db-<hash>\"." >&2
+        echo "This guard exists to tell you that HERE, with the file path and" >&2
+        echo "the key names in hand, instead of from inside a container log." >&2
+        return 1
+    fi
+    return 0
+}
+
 # Sourcing this file defines the helpers above and dispatches nothing. That is
 # what lets tests/unit/test_fc_sh.py assert the exit criterion and the argument
 # guards against synthetic input, with no stack running and no Docker involved —
@@ -238,6 +401,63 @@ shift || true
 
 case "$cmd" in
   up)
+    # Refuse to build or start anything on a .env that is short of a role
+    # password.
+    #
+    # HISTORICAL, and why this guard exists: `./fc.sh up` used to succeed, the
+    # migrate service exited 0 after logging "no password supplied for <role>,
+    # leaving it unset", and the stack then ran with fleet_writer and/or
+    # grafana_ro having NO password set, so nothing failed until a consumer
+    # tried to authenticate. The cluster version of the same hole put four pods
+    # (fleet-api x2, grafana, processor) into CreateContainerConfigError while
+    # the migrate Job still reported `Completed`.
+    #
+    # AS OF THIS CHANGE db/migrate.sh fails on that condition instead, so the
+    # migrate service exits 1 and the processor and fleet-api -- which gate on
+    # `migrate: {condition: service_completed_successfully}` at
+    # deploy/compose/docker-compose.yml:141 and :224 -- correctly never start.
+    # That is a much better failure, but it is still a failure discovered from
+    # inside a container log after a full image build. This guard moves it to
+    # before the build, with the file path and the key names in hand. See the
+    # comment on assert_env_keys above and the k8s-apply arm below.
+    #
+    # KEY-LIST ASYMMETRY, ON PURPOSE. This list has five keys; the k8s-apply
+    # arm's has six. FLEET_API_PASSWORD is absent here because Compose's
+    # fleet-api connects as the SUPERUSER:
+    #   deploy/compose/docker-compose.yml:226 ->
+    #     FLEET_DB_DSN: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@...
+    # whereas the cluster's deploy/k8s/base/fleet-api.yaml:128 connects as
+    # `fleet_api`. Requiring FLEET_API_PASSWORD here would fail the guard on a
+    # key that nothing in Compose reads. DO NOT "fix" this list by adding it --
+    # the drift is in the DSNs, not here. The same note is recorded in
+    # .env.example, per CLAUDE.md Rule 1's requirement that a value coupled
+    # across two files says so in both places. The rest of the list is what
+    # Compose actually reads: migrate gets FLEET_WRITER_PASSWORD and
+    # GRAFANA_RO_PASSWORD (docker-compose.yml:77-78), the processor's DSN uses
+    # ${FLEET_WRITER_PASSWORD} (line 173), and Grafana's FC_DB_PASSWORD uses
+    # ${GRAFANA_RO_PASSWORD} (line 310).
+    #
+    # ORDERING FACT: `.env` has ALREADY been sourced by `set -a; . ./.env;
+    # set +a` at fc.sh:395, before any case arm runs. This guard therefore
+    # cannot and does not prevent that export -- it prevents the build and the
+    # start. Moving the guard earlier would not help either, since the export is
+    # unconditional and happens for every subcommand.
+    #
+    # The fresh-clone path is unaffected: when .env is absent, fc.sh:391-394
+    # copies .env.example wholesale, so every key is present and this passes.
+    #
+    # exit 2, not 1: 2 is what die() uses in this script for a precondition or
+    # usage failure, which is what a short env file is. exit 1 is reserved for
+    # `verify`/`k8s-verify`, where the assertion is about a stack that is
+    # actually running. Tested explicitly with `if ! ...` rather than left to
+    # `set -e` so the exit code is chosen here and is visible at the call site.
+    if ! assert_env_keys "$ROOT/.env" \
+         POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB \
+         FLEET_WRITER_PASSWORD GRAFANA_RO_PASSWORD; then
+        # Nothing further printed on purpose: assert_env_keys has already named
+        # every missing key, the file, its .example and the consequence.
+        exit 2
+    fi
     dc up -d --build
     echo
     echo "  Web UI     http://localhost:${WEB_UI_PORT:-8088}/"
@@ -590,6 +810,56 @@ case "$cmd" in
         echo >&2
         echo "Read-only commands (k8s-status, k8s-verify, k8s-psql, k8s-logs," >&2
         echo "k8s-scale) work against FABRIC with KUBECONFIG set." >&2
+        exit 2
+    fi
+    # Refuse the apply on a secret.env that is short of a key, BEFORE anything
+    # mutates the cluster. This is the layer that was missing when all three
+    # role passwords went absent and every layer still reported success:
+    # migrate-job.yaml marks the three password secretKeyRefs `optional: true`,
+    # db/migrate.sh USED TO skip an unsupplied password and exit 0 so the Job
+    # reported `Completed` (it now fails on that condition instead -- see the
+    # role-passwords section of db/migrate.sh), and the three consumers
+    # reference the SAME keys as REQUIRED
+    # secretKeyRefs -- so fleet-api x2, grafana and processor (four pods) all
+    # sat in CreateContainerConfigError with "couldn't find key
+    # FLEET_WRITER_PASSWORD in Secret fleet/fleet-db-<hash>" while JetStream lag
+    # climbed to 459/500 because the processor never started. See the full
+    # account on assert_env_keys above.
+    #
+    # PLACEMENT IS LOAD-BEARING, two ways:
+    #   - AFTER the fabric refusal above, so the fabric overlay keeps exiting 2
+    #     with its own message and never reaches a check that does not apply to
+    #     it. The fabric overlay seals its keys with kubeseal and has no plain
+    #     secret.env to read, so it is deliberately NOT covered here; the
+    #     equivalent check would belong in deploy/fabric/fleetctl.py, which this
+    #     change does not touch.
+    #   - BEFORE `k delete job migrate` below, which mutates the cluster. A
+    #     guard that ran after it would already have destroyed the Job while
+    #     refusing to replace it.
+    #
+    # k8s-up reaches this through `"$0" k8s-apply`, so the guard covers the
+    # whole k8s-up sequence's apply step without needing its own copy there.
+    #
+    # DELIBERATELY NOT GUARDED: k8s-diff, k8s-build, k8s-load and k8s-push.
+    # None of them reads secret.env or mutates the cluster's Secret, and a
+    # guard on a read-only or image-only target would fail the very `k8s-diff`
+    # an operator ran to find out what is wrong. k8s-apply is the single point
+    # at which a short secret.env becomes a broken cluster, so it is the single
+    # point that needs the check.
+    #
+    # Six keys here against five in the `up` arm: FLEET_API_PASSWORD is
+    # required on the cluster because deploy/k8s/base/fleet-api.yaml:128
+    # connects as `fleet_api`, while Compose connects as the superuser. See the
+    # `up` arm for the full note.
+    #
+    # exit 2 for the same reason as the `up` arm: a short env file is a
+    # precondition failure, which is die()'s code, not a failed assertion about
+    # a running stack (exit 1, used by k8s-verify).
+    if ! assert_env_keys "$ROOT/deploy/k8s/overlays/$K8S_OVERLAY/secret.env" \
+         POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB \
+         FLEET_WRITER_PASSWORD FLEET_API_PASSWORD GRAFANA_RO_PASSWORD; then
+        # Nothing further printed on purpose: assert_env_keys has already named
+        # every missing key, the file, its .example and the consequence.
         exit 2
     fi
     # A Job's spec is immutable. Once a migration is added the generated
