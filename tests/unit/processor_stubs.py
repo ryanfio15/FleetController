@@ -22,10 +22,18 @@ Prometheus registry.
 """
 
 import contextlib
+import os
 import sys
 from types import ModuleType
 
 from conftest import import_service
+
+# `PROCESSOR_DB_DSN` has no default any more (A-210): a manifest that forgets it
+# used to connect as the superuser and table owner with the stack's de facto
+# password, which the least-privilege split turned from untidy into a silent
+# re-grant of DROP/TRUNCATE. Importing the settings module therefore needs a
+# value, so supply an obviously-fake one for the duration of the import.
+TEST_DSN = "postgresql://fleet_writer:unused@127.0.0.1:1/fleet_test"
 
 
 class FakeMetric:
@@ -146,10 +154,16 @@ def import_processor(module: str):
     """
     stubs = _stubs()
     saved = {name: sys.modules.get(name) for name in stubs}
+    saved_dsn = os.environ.get("PROCESSOR_DB_DSN")
     sys.modules.update(stubs)
+    os.environ.setdefault("PROCESSOR_DB_DSN", TEST_DSN)
     try:
         return import_service("stream-processor", module)
     finally:
+        if saved_dsn is None:
+            os.environ.pop("PROCESSOR_DB_DSN", None)
+        else:
+            os.environ["PROCESSOR_DB_DSN"] = saved_dsn
         for name, previous in saved.items():
             if previous is None:
                 sys.modules.pop(name, None)

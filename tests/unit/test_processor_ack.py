@@ -280,6 +280,69 @@ def test_the_alert_statement_escalates_rather_than_discarding_a_critical():
     assert "RETURNING alert_id" in sql, "the counter reads cur.rowcount from this"
 
 
+def test_the_database_dsn_is_required(monkeypatch):
+    """A-210. It used to default to
+    `postgresql://fleet:devpassword@timescaledb:5432/fleet`, which the
+    least-privilege split turned from untidy into dangerous: a manifest that
+    forgets `PROCESSOR_DB_DSN` would silently connect as the superuser and
+    table owner — handing the component downstream of untrusted device input
+    DROP and TRUNCATE on every table — and *work*, so nothing would draw
+    attention to it."""
+    import pydantic
+
+    monkeypatch.delenv("PROCESSOR_DB_DSN", raising=False)
+    with pytest.raises(pydantic.ValidationError):
+        type(settings)()
+
+
+class FlakyPool:
+    """A pool that is unreachable for the first `failures` attempts."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.waits = 0
+        self.opened_without_waiting = None
+
+    async def open(self, wait=True, timeout=None):
+        self.opened_without_waiting = wait is False
+
+    async def wait(self, timeout=None):
+        self.waits += 1
+        if self.waits <= self.failures:
+            raise TimeoutError("pool is still empty")
+
+
+def test_a_database_that_is_not_ready_yet_is_waited_for_not_fatal(monkeypatch):
+    """A-128. `pool.open(wait=True, timeout=60)` raised and killed the process
+    if TimescaleDB was not reachable in 60 s, so an ordinary cold start — the
+    database pod still pulling its image, or the migrate Job unfinished —
+    became a CrashLoopBackOff whose own backoff delayed the recovery it was
+    waiting for, while the restart count made a healthy first boot look like a
+    broken deployment.
+
+    A manifest cannot fix this: an initContainer polling `pg_isready` needs a
+    psql binary, so it would pull the timescaledb image into this pod purely to
+    wait — and that pull is the thing being waited on."""
+    monkeypatch.setattr(main, "_infra_backoff", lambda attempt: 0.001)
+    pool = FlakyPool(failures=4)
+
+    assert asyncio.run(main._wait_for_database(pool)) is True
+    assert pool.waits == 5, "it must keep retrying, not give up after one timeout"
+    assert pool.opened_without_waiting is True, (
+        "open(wait=False) first, so the retry loop owns the waiting"
+    )
+
+
+def test_waiting_for_the_database_still_honours_shutdown(monkeypatch):
+    """A SIGTERM during a long outage must be a clean exit, not a hang."""
+    monkeypatch.setattr(main, "_infra_backoff", lambda attempt: 0.001)
+    main._shutdown.set()
+    try:
+        assert asyncio.run(main._wait_for_database(FlakyPool(failures=10**6))) is False
+    finally:
+        main._shutdown.clear()
+
+
 def test_the_dtc_upsert_keys_on_the_open_episode():
     """A-108. The conflict target was the primary key, whose `first_seen` was
     bound to the newest timestamp in the current batch — a different value

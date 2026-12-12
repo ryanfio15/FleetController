@@ -433,6 +433,54 @@ async def _publish_lag(sub) -> None:
         pass
 
 
+async def _wait_for_database(pool: AsyncConnectionPool) -> bool:
+    """Open the pool, retrying with backoff until it works or we are shut down.
+
+    A-128/A-210. This used to be `await pool.open(wait=True, timeout=60)`,
+    which raises `PoolTimeout` and kills the process if TimescaleDB is not
+    reachable within 60 s. Every ordinary cold start can exceed that — the
+    database pod still pulling its 400 MB image, the migrate Job not finished,
+    a node drain, a PVC remount — and the result is a CrashLoopBackOff whose
+    own backoff then *delays* the recovery it is waiting for, while the restart
+    count makes a healthy first boot look like a broken deployment.
+
+    Nothing in a manifest fixes this. An initContainer polling `pg_isready`
+    needs a psql binary, which means pulling the timescaledb image into this
+    pod purely in order to wait — and that image pull is the very thing being
+    waited on, so the mitigation widens the window it is covering. Raising the
+    timeout to 120 is the same defect with a different constant. A-206 set the
+    precedent in fleet-api: retry in the process, and let the readiness signal
+    carry the truth.
+
+    Returns False only if shutdown was requested while waiting, so SIGTERM
+    during a long outage is still a clean exit rather than a hang.
+    """
+    await pool.open(wait=False)
+
+    attempt = 0
+    while not _shutdown.is_set():
+        attempt += 1
+        try:
+            await pool.wait(timeout=settings.db_connect_timeout_seconds)
+        except Exception as exc:
+            delay = _infra_backoff(attempt)
+            log.warning(
+                "database not ready, retrying",
+                exc_info=exc,
+                extra={"attempt": attempt, "delay": delay},
+            )
+            try:
+                await asyncio.wait_for(_shutdown.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            log.info("database ready", extra={"attempt": attempt})
+            return True
+
+    log.info("shutting down before the database became ready")
+    return False
+
+
 async def main() -> None:
     start_http_server(settings.metrics_port)
 
@@ -446,8 +494,9 @@ async def main() -> None:
         max_size=settings.db_pool_max,
         open=False,
     )
-    await pool.open(wait=True, timeout=60)
-    log.info("database ready")
+    if not await _wait_for_database(pool):
+        await pool.close()
+        return
 
     try:
         await asyncio.gather(

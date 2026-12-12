@@ -52,7 +52,15 @@ class Settings(BaseSettings):
     # wall-clock, not message count — so there is no separate knob here. See
     # `_extend_ack_deadlines` in main.py.
 
-    db_dsn: str = "postgresql://fleet:devpassword@timescaledb:5432/fleet"
+    # Required, with no default (A-210, as fleet-api already does). It used to
+    # default to `postgresql://fleet:devpassword@timescaledb:5432/fleet`, which
+    # became a worse failure the moment the privilege split existed: a manifest
+    # that forgets `PROCESSOR_DB_DSN` would silently connect as the **superuser
+    # and table owner**, with the stack's de facto password, and work — so the
+    # component downstream of untrusted device input would quietly regain
+    # DROP/TRUNCATE on every table and nothing would fail to draw attention to
+    # it. Absent configuration must now refuse to start.
+    db_dsn: str
     db_pool_min: int = 1
 
     # 2, not 4. This wave gave the lag gauge an honest value and raised
@@ -64,6 +72,11 @@ class Settings(BaseSettings):
     # checkout per statement and `handle()` one per batch, so 2 per replica is
     # ample; raising it again needs the connection budget recomputed.
     db_pool_max: int = 2
+
+    # How long each attempt to reach the database waits before backing off.
+    # Deliberately short: `_wait_for_database` retries forever, so this is the
+    # granularity of the retry loop, not a deadline on the database appearing.
+    db_connect_timeout_seconds: float = 10.0
 
     metrics_port: int = 9100
 
