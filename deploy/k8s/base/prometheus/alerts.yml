@@ -1,0 +1,364 @@
+# Alert rules.  B-207, B-216, docs/TECHNICAL_PLAN.md §9, §12
+#
+# Every rule below names the finding whose failure mode it makes visible. That
+# is the point of the file rather than decoration: this project's §12 risk
+# register and §6.2/§6.4/§6.5 all describe failures that are *silent*, and
+# before this file existed none of them was observed by anything. B-001
+# (deleting the TimescaleDB liveness probe that kills the database during crash
+# recovery) is deliberately sequenced behind this file, because that fix trades
+# a visible crash loop for a silent hang and is only safe once a silent hang is
+# noticed.
+#
+# Three conventions hold throughout:
+#
+#  1. **`max()`, not `sum()`, for any gauge every replica sets to the same
+#     value.** `processor_consumer_pending`, `processor_consumer_ack_pending`,
+#     `processor_rollup_watermark_age_seconds` and the `jetstream_stream_*`
+#     gauges are all *descriptions of a shared remote object* published
+#     independently by each replica, so summing them reads 6x at six replicas
+#     and 4x at four ingest pods (A-124). Counters of a replica's own work —
+#     `processor_rows_written_total`, `ingest_requests_total` — are summed.
+#  2. **Alert on the gauge, never on readiness.** A-008 deliberately decoupled
+#     ingest's /readyz from NATS so that a broker outage could not
+#     CrashLoopBackOff the whole ingest tier. The cost of that correct fix is
+#     that readiness is now silent about the failure, which is why
+#     `IngestNatsDisconnected` reads `ingest_nats_connected` and
+#     `IngestRefusingTelemetry` reads the 503 rate.
+#  3. **A threshold alert cannot see a missing sample.** Hence the first group:
+#     `up == 0` and `absent()` are the only rules that fire when the pipeline
+#     stops being *observed* rather than stops working, and B2 established the
+#     concrete mechanism — a telemetry flood can crowd the metrics scrape out of
+#     Envoy's process-global connection cap, which is not fixable inside a
+#     per-listener config and therefore has to be alerted on.
+#
+# `promtool check rules` was NOT run: the `prom/prometheus` image is not present
+# locally and the review guardrails exclude installing or pulling anything. The
+# compensating check is `tests/unit/test_monitoring.py`, which asserts that
+# every metric name referenced below is defined in a service's Python source —
+# the failure mode that matters here is a rule on a metric that does not exist,
+# which is structurally always false and passes every test that only looks at
+# syntax.
+
+groups:
+  # ======================================================== is it observed? ==
+  - name: fleet-collection
+    interval: 30s
+    rules:
+      - alert: MetricsTargetDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }}/{{ $labels.pod }}"
+          description: >-
+            The target is discovered but not answering. Every threshold rule in
+            this file is blind to this pod's series while it lasts, so treat a
+            quiet dashboard during this alert as unknown rather than healthy.
+
+      # The sharper half, and the one B2 asked for by name. `up == 0` needs the
+      # target to still be discovered; `absent()` fires when the series is gone
+      # entirely - the ingest pods never came up, the NetworkPolicy allowance
+      # for the apiserver is missing so discovery returns nothing, or the label
+      # the relabel rules key on was renamed. All three look identical from a
+      # dashboard: empty panels.
+      - alert: IngestMetricsAbsent
+        expr: absent(up{job="ingest"})
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No ingest scrape target exists at all"
+          description: >-
+            Not "the target is down" but "there is no target". Check service
+            discovery first: Prometheus needs egress to the apiserver, which a
+            default-deny namespace does not grant by default.
+
+      # Meta-monitoring. A rule that fails to evaluate is an alert that never
+      # fires, which is B-216's defect one layer up - and the only place it can
+      # be seen is Prometheus's own metrics.
+      - alert: PrometheusRuleEvaluationFailing
+        expr: increase(prometheus_rule_evaluation_failures_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A rule in this file is failing to evaluate"
+          description: >-
+            Some alert below is therefore silently never firing. Check /rules
+            in the Prometheus UI for the group that is erroring.
+
+  # ========================================================== the write path ==
+  - name: fleet-write-path
+    interval: 30s
+    rules:
+      # A-008. `min()` so one disconnected replica out of four is enough: a
+      # pod that cannot reach JetStream returns 503 for every batch routed to
+      # it, and kube-proxy has no idea.
+      - alert: IngestNatsDisconnected
+        expr: min(ingest_nats_connected) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "An ingest replica has no usable JetStream connection"
+          description: >-
+            Telemetry routed to that replica is refused with 503. Readiness
+            will not show this: A-008 decoupled /readyz from NATS on purpose so
+            that a broker outage could not restart the ingest tier, which makes
+            this gauge the only signal.
+
+      # A-006 / B-103. With DiscardPolicy.NEW a full stream *rejects* the
+      # publish, so a sustained 503 rate is end-to-end backpressure reaching the
+      # device - the behaviour the write-path fix was for. It is correct and it
+      # is still an outage: the devices are buffering and their buffers are
+      # finite (30 minutes at the sim's cap).
+      - alert: IngestRefusingTelemetry
+        expr: sum(rate(ingest_requests_total{status="503"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ingest has been refusing telemetry for 10 minutes"
+          description: >-
+            Either JetStream is unreachable or it is full. Check
+            IngestNatsDisconnected and JetStreamNearCapacity to tell the two
+            apart - they need opposite responses.
+
+      # B-103 / B-207. 80% of the stream's `max_bytes`. The 4 GiB literal is a
+      # second copy of `ingest-api/app/settings.py:stream_max_bytes`, which is
+      # unavoidable because nothing exports the stream's configured limit - only
+      # its current size. If that setting changes, this number has to change
+      # with it, and tests/unit/test_monitoring.py pins the pair.
+      - alert: JetStreamNearCapacity
+        expr: max(jetstream_stream_bytes{stream="TELEMETRY"}) / 4294967296 > 0.8
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "JetStream TELEMETRY is over 80% of max_bytes"
+          description: >-
+            At 50 cars steady state sits near 3.4 GiB of 4 GiB with zero
+            backlog, so there is little room for one. Above ~58 vehicles
+            max_bytes binds before the 24 h max_age and the replay window
+            collapses as 1/N - and JetStream replay is the whole stated
+            justification for accepting a single-replica data tier.
+
+      # B-207's `processor_consumer_pending > 500 for 10m`, which is also KEDA's
+      # own `lagThreshold`, so this fires at roughly the point the autoscaler
+      # stops being able to help.
+      - alert: ProcessorConsumerLagHigh
+        expr: max(processor_consumer_pending) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer lag has been above 500 for 10 minutes"
+          description: >-
+            KEDA is at or near six replicas by now. If the constraint is the
+            single writer rather than the consumer, adding replicas adds
+            connections to the database that caused it (B-109) - check
+            ProcessorRetryBacklogSaturated and the batch p99 before scaling
+            anything by hand.
+
+      # B-216, as closely as it can be written without the
+      # `processor_lag_poll_errors_total` counter the finding asked for.
+      # `_publish_lag()` wraps `consumer_info()` in `except Exception: pass`, so
+      # a JetStream API failure leaves this gauge **frozen at its last value
+      # with no error signal** - and a frozen gauge below the threshold means
+      # ProcessorConsumerLagHigh can never fire again.
+      #
+      # `changes() == 0` alone cannot distinguish "frozen by error" from
+      # "legitimately constant", so it is guarded by the processor demonstrably
+      # doing work: if rows are being written then the consumer is active and
+      # `num_pending` must be moving. An idle deployment writes no rows and is
+      # therefore exempt rather than noisy.
+      - alert: ProcessorLagSignalStale
+        expr: >-
+          max(changes(processor_consumer_pending[30m])) == 0
+          and max(rate(processor_rows_written_total[5m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The consumer-lag gauge is frozen while the processor is working"
+          description: >-
+            `_publish_lag()` swallows every exception, so this is what a failing
+            `consumer_info()` looks like from outside. While it lasts,
+            ProcessorConsumerLagHigh cannot fire and KEDA is scaling on a
+            constant.
+
+      # B2 3a. `max_ack_pending` is 2000; at the cap JetStream stops delivering
+      # altogether. The realistic trigger is a systematic poison class plus an
+      # unreachable DLQ, which naks forever - see ProcessorDlqUnavailable.
+      - alert: ProcessorRetryBacklogSaturated
+        expr: max(processor_consumer_ack_pending) > 1800
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The retry backlog is close to max_ack_pending (2000)"
+          description: >-
+            At 2000 the consumer is fully stalled: JetStream delivers nothing
+            further and the pipeline has stopped, while `pending` keeps growing
+            at the true arrival rate. This is a multi-hour queue, so it will not
+            clear on its own.
+
+      # B2's explicit request, recorded as a residual risk they accepted on the
+      # condition that it became alertable here. Terminating a batch that was
+      # never recorded anywhere is the silent loss A-101 is about, so the code
+      # correctly naks instead - which means these messages can never leave the
+      # ack-pending set until the DLQ is reachable.
+      - alert: ProcessorDlqUnavailable
+        expr: sum(rate(processor_dlq_total{reason="dlq_unavailable"}[10m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The DLQ is unreachable and condemned batches cannot be parked"
+          description: >-
+            Those messages nak forever and will fill all 2000 ack-pending slots,
+            wedging the consumer. Check that the TELEMETRY_DLQ stream exists and
+            is under its own 256 MiB max_bytes.
+
+      # A-101. Any non-zero DLQ rate at all is a batch that could never be
+      # stored. The `reason` label is the SQLSTATE class that condemned it, so
+      # the alert carries its own first diagnostic step.
+      - alert: ProcessorBatchesCondemned
+        expr: sum by (reason) (rate(processor_dlq_total[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Batches are being sent to the DLQ ({{ $labels.reason }})"
+          description: >-
+            Telemetry that will never reach `readings` without manual replay. A
+            rolling upgrade where the processor carries a newer fc_common than
+            ingest produces exactly this: the processor condemns batches ingest
+            accepted.
+
+      # Counts the exception path rather than the condemnation path, so this is
+      # the leading indicator for the two above.
+      - alert: ProcessorBatchesFailing
+        expr: sum(rate(processor_batches_total{outcome="error"}[10m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The processor has been failing batches for 15 minutes"
+          description: >-
+            Sustained retries against a database that is not recovering.
+            Exponential backoff means this can persist for hours without any
+            message being lost, which is the intended behaviour and is still an
+            outage.
+
+  # =========================================================== the read path ==
+  - name: fleet-read-path
+    interval: 30s
+    rules:
+      # B-207's `rate(processor_rollup_passes_total{outcome="error"}[10m]) > 0`.
+      # This is the single most consequential rule in the file: when the rollup
+      # stops completing, trips stop being derived and sustained-condition
+      # alerts stop being opened and closed - and `outcome="ok"` keeps
+      # incrementing for the statements that did succeed, so the dashboard looks
+      # healthy. A-102's leaked advisory lock produced exactly this for up to an
+      # hour at a time.
+      - alert: RollupPassFailing
+        expr: sum(rate(processor_rollup_passes_total{outcome="error"}[10m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The SQL rollup is failing"
+          description: >-
+            Trips and sustained-condition alerts are not being derived. The
+            processor logs name the statement that failed; a 30 s
+            statement_timeout on TRIPS is the most likely one and
+            RollupWatermarkFallingBehind is its cause.
+
+      # B2 6b. The realised scan width, which before Wave 1 was a cost nothing
+      # observed. Healthy is ~30-55 minutes. MAX_SCAN_HOURS is 3, so 2 hours
+      # fires an hour before the clamp binds rather than once it already has -
+      # a backstop set above the defect it backstops is not a backstop.
+      - alert: RollupWatermarkFallingBehind
+        expr: max(processor_rollup_watermark_age_seconds) > 7200
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The TRIPS watermark is more than two hours behind"
+          description: >-
+            The rollup is scanning a window that wide on every 60 s pass. A
+            vehicle driving without a 180 s stop holds its own window open -
+            `./fc.sh fault overheat` does this by design, because an overheating
+            car never parks. At MAX_SCAN_HOURS the scan is clamped and the
+            oldest in-progress trip stops being recorded.
+
+      # There is deliberately no rule on `fleet_api_requests_total` here. A-207
+      # built that counter correctly - one middleware, so a 5xx no route returns
+      # is still counted - but fleet-api serves /metrics on the same 8081 as
+      # /api/v1, and B-208 has just closed that port to everything except the
+      # two ingress-controller namespaces. Nothing scrapes it, so a rule on it
+      # would be a rule that can never fire, which is the defect B-216 is about
+      # rather than coverage. It arrives with the separate metrics port.
+
+  # ============================================================== the devices ==
+  - name: fleet-devices
+    interval: 30s
+    rules:
+      # B-207's `rate(sim_readings_dropped_total[5m]) > 0`, and A-325's whole
+      # point: this counter is the only instrumented loss door in B-103's
+      # backpressure chain, and nothing read it in either environment until now.
+      # `reason` separates buffer overflow from a 4xx the device chose to drop
+      # on, which are different problems - a sustained 403 discards 100% of one
+      # vehicle's data and looks like silence.
+      - alert: SimReadingsDropped
+        expr: sum by (reason) (rate(sim_readings_dropped_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Simulated vehicles are dropping readings ({{ $labels.reason }})"
+          description: >-
+            Permanent loss at the device, counted but previously unobserved.
+            `buffer_full` means the outage outlasted the 20,000-reading buffer;
+            an `http_4xx` reason means ingest is rejecting the batch and the
+            device is discarding it by design.
+
+      # Half the 20,000-reading cap. The buffer is in memory and not the on-disk
+      # ring §6.5 specifies (A-306), so a restart loses it - which makes
+      # "filling" a more useful alert here than "full".
+      - alert: SimBufferFilling
+        expr: max(sim_buffer_readings) > 10000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A vehicle's forward buffer is over half full"
+          description: >-
+            The device has been unable to deliver for a sustained period. At the
+            20,000 cap it begins dropping the oldest readings, and the buffer is
+            an in-memory deque, so a pod restart before then loses it silently.
+
+  # ===================================================================== SLOs ==
+  - name: fleet-slo
+    interval: 30s
+    rules:
+      # §9's device-facing SLO: p99 < 100 ms. The worst case is bounded at 5 s
+      # by the publish timeout, so a flat 5 s here is a stall rather than
+      # slowness, and Envoy's circuit breaker should be shedding at 56 offered
+      # requests per pod before latency gets there.
+      - alert: PublishLatencySloBreached
+        expr: >-
+          histogram_quantile(0.99,
+            sum by (le) (rate(ingest_publish_duration_seconds_bucket[10m]))) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Publish p99 is over the 100 ms SLO"
+          description: >-
+            §9's budget for the device-facing hop. Check JetStreamNearCapacity
+            and the NATS pod's IO: B-105 notes that the broker's file store and
+            the database share one physical filesystem on state-1, which is an
+            undamped feedback loop rather than a coincidence.

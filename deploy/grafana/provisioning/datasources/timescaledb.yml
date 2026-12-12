@@ -1,19 +1,61 @@
 apiVersion: 1
 
+# B-201 / B-211. This datasource used to authenticate as ${FC_DB_USER}, i.e.
+# POSTGRES_USER — the TimescaleDB superuser and the owner of every table. With
+# anonymous Grafana in front of it that was arbitrary SQL for an unauthenticated
+# visitor: `DROP TABLE readings` against an unreplicated tier, `COPY ... FROM
+# PROGRAM` for command execution inside the timescaledb pod, and a complete
+# bypass of fleet-api's `owner_id` predicate — which §5.3 notes the table owner
+# bypasses even once RLS exists.
+#
+# `grafana_ro` is created by db/migrations/004 with `pg_read_all_data` and
+# nothing else: no INSERT, no DDL, no ownership, no superuser. So the worst an
+# anonymous caller can now do through Grafana is read, which is a different
+# severity of problem and the one P3's authentication closes.
+#
+# **The role is hardcoded, not ${FC_DB_USER}.** It is a property of the
+# deployment's privilege model, not of its credentials, and an environment
+# variable here would mean the one thing that has to be true — that this
+# connection is not the table owner — could be undone by a stray value in a
+# `.env`.
+#
+# ${FC_DB_PASSWORD} is `GRAFANA_RO_PASSWORD`, a Secret key of its own rather
+# than POSTGRES_PASSWORD. Grafana connects over the pod network, so pg_hba's
+# `host all all all scram-sha-256` line applies and the NULL password 004
+# leaves on the role is not usable here — unlike the postgres_exporter sidecar,
+# which reaches Postgres over 127.0.0.1 and is covered by the `trust` lines, and
+# therefore needs no key at all. **db/migrate.sh must run
+# `ALTER ROLE grafana_ro PASSWORD` from that key on every bring-up**, or this
+# datasource cannot connect.
 datasources:
   - name: TimescaleDB
     type: postgres
     uid: fc-timescale
     url: timescaledb:5432
-    user: ${FC_DB_USER}
+    user: grafana_ro
     isDefault: true
     jsonData:
       database: ${FC_DB_NAME}
       sslmode: disable
       postgresVersion: 1600
       timescaledb: true
+      # B-114. Unset, this takes Grafana's own default of 100 — so a refresh
+      # storm across the dashboard's panels could open more connections than
+      # every other consumer of this database combined and exhaust
+      # `max_connections`, which B-005 measured at **50**, not 100. The
+      # processor would then fail to open a connection, every batch would nak,
+      # and A-101's retry budget would start running against data still in the
+      # buffer: a read-path setting becomes a write-path data-loss trigger.
+      #
+      # The budget this has to fit inside: processor 6 replicas x 2 = 12,
+      # fleet-api 2 x 10 = 20, pg-backup 1, migrate 1 = 34 of 50. Four leaves
+      # headroom and is ample for a dashboard whose panels are serialised by
+      # the browser anyway.
+      maxOpenConns: 4
+      maxIdleConns: 2
+      # Seconds. Bounds how long a pooled connection survives, so a Grafana
+      # that was idle across a database restart does not serve errors from a
+      # pool of dead sockets.
+      connMaxLifetime: 3600
     secureJsonData:
       password: ${FC_DB_PASSWORD}
-    # Stage 0 reuses the application role. P3 splits out a read-only grafana
-    # role — required anyway, since RLS is bypassed by the table owner
-    # (TECHNICAL_PLAN §5.3).

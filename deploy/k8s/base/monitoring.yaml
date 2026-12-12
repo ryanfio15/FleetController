@@ -1,0 +1,266 @@
+# Prometheus — the collection tier.  B-207, docs/TECHNICAL_PLAN.md §9
+#
+# Every service in this project exposes metrics, Envoy republishes the
+# loopback-bound ingest-api `/metrics` alongside its own stats on one target, a
+# postgres_exporter sidecar runs, and four NetworkPolicies open metrics ports
+# namespace-wide for a scraper. Until this file, **nothing scraped any of it**:
+# no Prometheus, no ServiceMonitor, no scrape config, no rules. §9 says "build
+# this in Stage 0, not at the end" and names four dashboards and four SLOs; the
+# tier all of it depends on was the piece that was missing, which is why only
+# one of the four dashboards existed and why none of the SLOs could be measured
+# outside a manual load test.
+#
+# Why self-hosted rather than managed, with B3's own arithmetic: at ~7,500
+# active series and 15-day retention this is ~2 GB of TSDB plus a fraction of a
+# core on node capacity that already exists — about $17/month against $313 for
+# the managed equivalent, running the same software behind the same Grafana.
+# Observability cost here is regressive (dominated by fixed per-node and per-pod
+# platform series), so the small deployment pays the highest relative price, and
+# managed services are the wrong answer at this size.
+#
+# What is deliberately NOT here:
+#
+#  * **Alertmanager.** No SMTP relay, no webhook, and a default-deny egress
+#    policy with no internet route, so it would have no receiver. Its only
+#    function would be rendering a list that `ALERTS{alertstate="firing"}`
+#    already gives the Pipeline Health dashboard. It goes in with the first real
+#    receiver, not before — a component whose only job is to display something
+#    already displayed is a thing to maintain, not a control.
+#  * **kube-prometheus-stack.** It brings an operator, CRDs and cluster-scoped
+#    RBAC for a cluster with eleven workloads in one namespace, and the
+#    PrometheusRule/ServiceMonitor CRDs would make these files unreadable
+#    without it installed. A plain Deployment keeps the scrape config and the
+#    alert rules reviewable as files, which is the same argument grafana.yaml
+#    makes about dashboards.
+#  * **A PodDisruptionBudget.** B-004/B-016: `minAvailable: 1` on a one-replica
+#    workload converts a drain into a hang. Losing metrics for the duration of a
+#    node drain is the correct trade.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: prometheus
+# This is the one pod in the namespace that genuinely needs the Kubernetes API,
+# which is what makes B-206's `automountServiceAccountToken: false` the right
+# default for the other eleven. Keeping it on its own ServiceAccount rather than
+# `default` means the grant below is scoped to Prometheus instead of to
+# everything.
+automountServiceAccountToken: true
+
+---
+# A namespace-scoped Role on `pods` and nothing else — not a ClusterRole, and no
+# access to Secrets at any point.
+#
+# That restriction is not tidiness. B-214 records that the project's 10-year
+# RSA-4096 root CA private key lives in Secret `fc-ca-key-pair` in this same
+# namespace, so possession of it mints a certificate for any `vehicle_id` for a
+# decade: the first RBAC object anyone writes in `fleet` has to be reviewed
+# against that, and this one is the narrowest grant that makes service discovery
+# work at all. `role: pod` reads only the pod list.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: prometheus
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: fleet
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: prometheus
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+
+---
+# 8Gi, not B-207's suggested 20Gi, and with a hard retention cap.
+#
+# B3's series estimate puts 15 days of this cluster's own metrics at ~2 GB, so
+# 20Gi would be seven times the need — and on FABRIC it is seven times the need
+# taken out of state-1's single 100 GB filesystem if the pod lands there.
+# `--storage.tsdb.retention.size=6GB` on the Deployment is the part that
+# matters: B-102's lesson is that `local-path` enforces no capacity at all, so a
+# PVC's declared size is advisory and the only real limit is one the process
+# imposes on itself.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: prometheus
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 8Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: prometheus
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate. The PVC is ReadWriteOnce, so a rolling update
+  # would start the new pod before releasing the volume and deadlock with the
+  # new pod Pending on a multi-attach error — a failure that reads as a storage
+  # fault rather than as a strategy mistake.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus
+    spec:
+      serviceAccountName: prometheus
+      # Legacy Docker-link service variables off, as everywhere else in this
+      # base: they collide with this project's SERVICE_-prefixed configuration.
+      enableServiceLinks: false
+      # Prometheus flushes its in-memory head block to disk on SIGTERM. The
+      # default 30 s is usually enough at this series count, but a WAL that is
+      # SIGKILLed mid-flush costs a replay on the next start, and the whole
+      # point of this pod is to still have the data after the event that made
+      # you want it.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        # B-205. `runAsNonRoot` appears nowhere else in deploy/ yet; a new
+        # workload is the cheapest place to start, and this one needs no
+        # privilege of any kind. 65534 is `nobody`, the uid the upstream image
+        # already runs as — asserted here rather than inherited, so a base-image
+        # change cannot silently promote it to root.
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          # Tag **and** digest, which is what B-212 asks for and the only form
+          # in this repository that has it. A bare `v3.5` or `latest` is a
+          # moving tag, and because a non-`latest` tag defaults
+          # `imagePullPolicy` to IfNotPresent, a moving tag is neither
+          # reproducible (two nodes joining a month apart run different builds
+          # and `kubectl describe` cannot tell you which) nor patched (a node
+          # that cached the image never re-pulls). The tag keeps the line
+          # readable and reviewable; the digest is what the kubelet actually
+          # resolves, so it appears in `kubectl describe` and cannot drift.
+          #
+          # This is the multi-arch *manifest list* digest, not a per-platform
+          # one, so it resolves on amd64 and arm64 alike. Replace both halves
+          # together when bumping; a digest with a stale tag beside it is worse
+          # than either alone.
+          image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=15d
+            - --storage.tsdb.retention.size=6GB
+            # Both lifecycle and admin APIs are left OFF deliberately.
+            # --web.enable-lifecycle would add an unauthenticated POST that
+            # anything in the namespace could use to force a config reload, and
+            # it is unnecessary: the config arrives as a hashed ConfigMap, so
+            # editing it rolls this pod. --web.enable-admin-api would add
+            # unauthenticated series deletion, i.e. a way to erase the evidence
+            # of the incident you are looking at.
+            - --log.format=json
+          ports:
+            - name: http
+              containerPort: 9090
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            # A WAL replay after an unclean shutdown can take longer than one
+            # probe period on a slow local-path volume, and restarting mid-replay
+            # restarts the replay — the same shape as B-001's liveness probe
+            # killing Postgres during crash recovery, which is the finding this
+            # whole file exists to make safe to fix.
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+            # readOnlyRootFilesystem means every writable path has to be
+            # declared. Prometheus writes only to its TSDB path in normal
+            # operation; /tmp is here so that a query that does spill has
+            # somewhere to go rather than failing on a read-only filesystem.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: prometheus-data
+        - name: tmp
+          emptyDir: {}
+
+# Not published through the Ingress, deliberately — see the note in
+# ingress.yaml. Prometheus has no authentication and its query API accepts
+# arbitrary PromQL, so exposing it would recreate the shape of B-201 one tier
+# over. Grafana reaches it in-cluster; a human reaches it with
+# `kubectl -n fleet port-forward svc/prometheus 9090`.

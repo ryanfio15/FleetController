@@ -1,0 +1,33 @@
+apiVersion: 1
+
+# B-207 / B-217. The second datasource, and the one three of §9's four
+# dashboards were always going to need.
+#
+# Everything this project measures about *itself* — consumer lag, throughput,
+# error rate, replica count, the p99 publish histogram against §9's 100 ms SLO,
+# the sim's drop counters — is a Prometheus series, not a row in TimescaleDB.
+# That is why only Fleet Overview existed: the other three were unbuildable
+# from a SQL datasource, not unwritten.
+#
+# `timeInterval` matches `scrape_interval` in deploy/k8s/base/monitoring.yaml.
+# Grafana substitutes it for `$__rate_interval`'s floor, so a `rate()` over a
+# window shorter than two scrapes cannot silently return nothing — which is the
+# single most common way a Prometheus panel draws a flat healthy line for a
+# service that is on fire.
+#
+# No credentials: Prometheus has no authentication and is a ClusterIP Service
+# reachable only from inside the namespace. It is deliberately **not** published
+# through the Ingress — see the note in deploy/k8s/base/ingress.yaml.
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: fc-prometheus
+    url: http://prometheus:9090
+    isDefault: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 30s
+      # Matches `--storage.tsdb.retention.time` on the Deployment. Grafana uses
+      # it to grey out time ranges it knows hold no data, rather than drawing an
+      # empty graph that looks like an outage.
+      incrementalQueryOverlapWindow: 10m

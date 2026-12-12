@@ -1,0 +1,607 @@
+{
+  "uid": "fc-pipeline-health",
+  "title": "FleetController — Pipeline Health",
+  "description": "B-217. The second of §9's four dashboards, and the one that could not be built before B-207: lag, throughput, error rate, replica count and the four SLOs are all Prometheus series, not rows in TimescaleDB, so a SQL-only Grafana had nowhere to draw them from. This is the dashboard that makes the pipeline's documented silent failures visible — each panel below names the finding whose failure mode it shows. It queries Prometheus only, so it costs the write-path database nothing and is safe to leave open.",
+  "tags": ["fleetcontroller", "pipeline", "slo"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "style": "dark",
+  "time": { "from": "now-1h", "to": "now" },
+  "timepicker": {
+    "refresh_intervals": ["30s", "1m", "5m", "15m", "30m", "1h"]
+  },
+  "templating": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Firing alerts",
+      "description": "Every rule in deploy/k8s/base/monitoring.yaml currently firing or pending, read from Prometheus's own synthetic `ALERTS` series. This panel is deliberately where an Alertmanager UI would otherwise be: with no SMTP relay, no webhook and a default-deny egress policy with no internet route, an Alertmanager on this cluster would have no receiver to notify and would exist only to render this same list. When a receiver exists, Alertmanager goes in and this panel stays as the in-cluster view.",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "cellOptions": { "type": "auto" } } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "severity" },
+            "properties": [
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              {
+                "id": "mappings",
+                "value": [
+                  { "type": "value", "options": {
+                      "warning":  { "text": "warning",  "color": "#fab219", "index": 0 },
+                      "critical": { "text": "critical", "color": "#d03b3b", "index": 1 }
+                  }}
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": { "showHeader": true },
+      "transformations": [
+        { "id": "organize", "options": { "excludeByName": { "Time": true, "Value": true, "__name__": true, "instance": true, "job": true } } }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "ALERTS",
+          "format": "table",
+          "instant": true
+        }
+      ]
+    },
+
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Consumer lag and retry backlog",
+      "description": "A-006 / A-101 / B-103 / B-216, and the number KEDA scales on. `pending` is stream messages not yet delivered; `ack_pending` is the retry backlog this review's Wave 1 created when it raised max_deliver to 1000 — a 2000-slot, multi-hour queue that previously had no depth metric at all, so five messages retrying and 2000 messages wedged looked identical. Both gauges are set identically by every replica, so these are `max()` and not `sum()`: summing would read 6x at six replicas (A-124). The dashed band at 2000 is `max_ack_pending`, where JetStream stops delivering and `pending` starts growing at the true arrival rate instead.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none",
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "transparent", "value": null },
+              { "color": "#fab219", "value": 500 },
+              { "color": "#d03b3b", "value": 2000 }
+            ]
+          }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "pending" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#3987e5" } }] },
+          { "matcher": { "id": "byName", "options": "ack_pending (retry backlog)" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#d95926" } }] }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "max(processor_consumer_pending)",
+          "legendFormat": "pending",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "max(processor_consumer_ack_pending)",
+          "legendFormat": "ack_pending (retry backlog)",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Throughput — rows written and readings accepted",
+      "description": "The two ends of the pipeline on one axis. A sustained gap between `ingest accepted` and `rows written` is the pipeline losing or queueing data, and it is the shape every finding in cluster CL-2 produces. `rows written` is summed across replicas because each replica counts its own distinct work.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "rowsps",
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "rows written" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#199e70" } }] },
+          { "matcher": { "id": "byName", "options": "ingest accepted" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#3987e5" } }] }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": ["mean"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum(rate(ingest_readings_total[2m]))",
+          "legendFormat": "ingest accepted",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum(rate(processor_rows_written_total[2m]))",
+          "legendFormat": "rows written",
+          "range": true
+        }
+      ]
+    },
+
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Ingest requests by status",
+      "description": "A-008 / A-207. The 503 rate is the backpressure signal: with DiscardPolicy.NEW a full JetStream refuses the publish and ingest returns 503 + Retry-After, which the device honours. So a rising 503 rate is the chain working, and a rising 400/403/413 rate is a device or a contract problem. Alert on this, never on readiness — A-008 deliberately decoupled /readyz from NATS so a broker outage cannot CrashLoopBackOff ingest, which means readiness is now silent about exactly this failure.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "stacking": { "mode": "normal", "group": "A" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "202" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#0ca30c" } }] },
+          { "matcher": { "id": "byName", "options": "503" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#fab219" } }] },
+          { "matcher": { "id": "byName", "options": "400" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#d95926" } }] },
+          { "matcher": { "id": "byName", "options": "403" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#d03b3b" } }] },
+          { "matcher": { "id": "byName", "options": "413" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#9085e9" } }] }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum by (status) (rate(ingest_requests_total[2m]))",
+          "legendFormat": "{{status}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Publish latency p99 vs the §9 SLO",
+      "description": "§9's SLO is p99 < 100 ms for the device-facing publish, and the dashed line is that budget. The histogram is ingest's own `ingest_publish_duration_seconds`; the worst case is bounded at 5 s by the publish timeout, so a flat 5 s here means NATS is stalling rather than slow.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none",
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "transparent", "value": null },
+              { "color": "#d03b3b", "value": 0.1 }
+            ]
+          }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "publish p99" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#3987e5" } }] },
+          { "matcher": { "id": "byName", "options": "batch p99" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#c98500" } }] }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ingest_publish_duration_seconds_bucket[5m])))",
+          "legendFormat": "publish p99",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(processor_batch_duration_seconds_bucket[5m])))",
+          "legendFormat": "batch p99",
+          "range": true
+        }
+      ]
+    },
+
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "JetStream stored bytes vs max_bytes",
+      "description": "B-103. The stream's `max_bytes` is 4 GiB and at 50 cars steady state sits near 3.4 GiB with zero backlog, so the band at 80% is roughly where a backlog stops fitting. Above ~58 vehicles `max_bytes` binds before the 24 h `max_age` and the replay window collapses as 1/N — which matters because JetStream replay is the entire stated justification for accepting a single-replica data tier. Published by ingest, which republishes the stream state, so this is `max()` across ingest replicas rather than a sum of the same number.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none",
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "transparent", "value": null },
+              { "color": "#fab219", "value": 3435973836 },
+              { "color": "#d03b3b", "value": 4294967296 }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "TELEMETRY messages" },
+            "properties": [
+              { "id": "unit", "value": "short" },
+              { "id": "custom.axisPlacement", "value": "right" },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "#5f6b7a" } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": ["lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "max by (stream) (jetstream_stream_bytes)",
+          "legendFormat": "{{stream}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "max(jetstream_stream_messages{stream=\"TELEMETRY\"})",
+          "legendFormat": "TELEMETRY messages",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Loss doors and suppressed errors",
+      "description": "Every counted loss door in B-103's backpressure chain on one axis, all of which should be flat at zero. `dlq` is a batch that could never be stored, by the SQLSTATE class that condemned it; `dlq_unavailable` specifically means the DLQ publish itself failed, so those messages nak forever and will fill all 2000 ack-pending slots. `sim dropped` is the device-side loss the sim does count — the only loss door in the chain that always had a metric, and which nothing collected until now (A-325). `nats errors` is here rather than on the request panel because that counter exists specifically to count the NATS client errors whose log line is suppressed, so it is an invisible failure by construction and this is the only place it becomes visible.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": ["sum"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum by (reason) (rate(processor_dlq_total[5m]))",
+          "legendFormat": "dlq {{reason}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum by (outcome) (rate(processor_batches_total{outcome=~\"poison|error\"}[5m]))",
+          "legendFormat": "batches {{outcome}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum by (reason) (rate(sim_readings_dropped_total[5m]))",
+          "legendFormat": "sim dropped {{reason}}",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum(rate(ingest_nats_errors_total[5m]))",
+          "legendFormat": "nats errors",
+          "range": true
+        }
+      ]
+    },
+
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Rollup — pass outcomes and realised scan width",
+      "description": "A-102 / A-105 / B-104, plus B2's required watermark gauge. `watermark age` is the width of the window TRIPS actually scans, and it is the read-path cost of the rollup expressed as the one number that governs it — B-104's verification step is this graph rather than an EXPLAIN. It should sit at tens of minutes. If it climbs toward the MAX_SCAN_HOURS clamp, one vehicle has been driving without a 180 s stop and is holding its own window open; if `error` is non-zero at the same time, the pass is timing out and trips and sustained alerts have silently stopped being derived while `ok` may still look healthy.",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "gradientMode": "none"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "watermark age" },
+            "properties": [
+              { "id": "unit", "value": "s" },
+              { "id": "custom.axisPlacement", "value": "right" },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "#9085e9" } }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "pass error" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#d03b3b" } }] },
+          { "matcher": { "id": "byName", "options": "pass ok" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#0ca30c" } }] },
+          { "matcher": { "id": "byName", "options": "pass skipped" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#5f6b7a" } }] }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "max(processor_rollup_watermark_age_seconds)",
+          "legendFormat": "watermark age",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum by (outcome) (rate(processor_rollup_passes_total[10m])) * 600",
+          "legendFormat": "pass {{outcome}}",
+          "range": true
+        }
+      ]
+    },
+
+    {
+      "id": 20,
+      "type": "stat",
+      "title": "Processor replicas",
+      "description": "B-109. KEDA scales this 1 to 6 on consumer lag. On a constant-rate workload an autoscaler cannot add steady-state capacity, so the honest reading of this panel is as a recovery indicator: a step up here means a backlog is draining, not that demand grew.",
+      "gridPos": { "h": 5, "w": 8, "x": 0, "y": 39 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "area",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "count(up{job=\"processor\"} == 1)",
+          "legendFormat": "replicas",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "stat",
+      "title": "Ingest → NATS connection",
+      "description": "A-008. 1 when every ingest replica holds a usable JetStream connection. This gauge exists because readiness deliberately no longer reports it: /readyz was decoupled from NATS so a broker outage could not CrashLoopBackOff the ingest tier, which means a NATS outage is now invisible to the probe by design and visible only here.",
+      "gridPos": { "h": 5, "w": 8, "x": 8, "y": 39 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "#d03b3b", "value": null },
+              { "color": "#0ca30c", "value": 1 }
+            ]
+          },
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DISCONNECTED", "index": 0 }, "1": { "text": "connected", "index": 1 } } }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "min(ingest_nats_connected)",
+          "legendFormat": "connected",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "stat",
+      "title": "Scrape targets up",
+      "description": "B2's required absence check, as a number. A telemetry flood can crowd the metrics scrape out of Envoy's process-global connection cap, and a crowded-out scrape is a missing sample — invisible to every threshold alert on this dashboard. This panel and the MetricsTargetDown / IngestMetricsAbsent rules are the only things that convert that from silent to visible.",
+      "gridPos": { "h": 5, "w": 8, "x": 16, "y": 39 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "sum(up)",
+          "legendFormat": "up",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "Batch body p99",
+      "description": "The realised size of an accepted telemetry batch, which is the evidence for one specific tuning decision. A-003 capped Envoy's buffered request body at 1 MiB, chosen from NATS's own max_payload — but a real 500-reading batch is ~40 KB, and the connection cap and that body cap multiply into the memory the 192Mi limit has to cover. B2's recommendation is 128 KiB, roughly 3x the largest legitimate body, which raises the connection ceiling from ~94 to ~750 at the same memory limit. This panel is how that number gets defended rather than assumed.",
+      "gridPos": { "h": 5, "w": 8, "x": 0, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "area",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ingest_batch_bytes_bucket[10m])))",
+          "legendFormat": "p99 bytes",
+          "range": true
+        }
+      ]
+    }
+  ]
+}

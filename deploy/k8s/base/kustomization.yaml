@@ -25,6 +25,11 @@ resources:
   - fleet-api.yaml
   - web-ui.yaml
   - grafana.yaml
+  # B-207. The collection tier everything else was already instrumented for.
+  # Listed after grafana.yaml because Grafana's second datasource points at it,
+  # though kustomize does not order applies and neither does kubectl — the
+  # ordering here is for the reader.
+  - monitoring.yaml
   - ingress.yaml
   - pg-backup.yaml
   # If the first bring-up on a new cluster fails in a way that looks like
@@ -58,6 +63,15 @@ configMapGenerator:
       - ../../../db/migrations/001_init.sql
       - ../../../db/migrations/002_seed_vehicles.sql
       - ../../../db/migrations/003_vehicle_ids_ordinal.sql
+      # 004 was absent from this list while the file existed on disk, which
+      # meant the migrate Job's ConfigMap did not contain it and **none of 004
+      # applied in Kubernetes at all** — no compression, no retention, no
+      # `readings_1m`, no `rollup_state`, and none of the three least-privilege
+      # roles. Compose bind-mounts db/migrations directly and so was unaffected,
+      # which is precisely the kind of divergence §4 rule 1 exists to prevent
+      # and the kind this generator exists to mechanise. Grafana's datasource
+      # now depends on 004 having run, because `grafana_ro` is created there.
+      - ../../../db/migrations/004_retention_rollup_state_and_roles.sql
       - ../../../db/migrate.sh
 
   - name: envoy-config
@@ -67,6 +81,11 @@ configMapGenerator:
   - name: grafana-datasources
     files:
       - timescaledb.yml=../../grafana/provisioning/datasources/timescaledb.yml
+      # B-207/B-217. Both files land in the one directory Grafana scans for
+      # datasource provisioning, so a second ConfigMap would be wrong here even
+      # though the dashboards needed one — the layout, not the count, is what
+      # decides.
+      - prometheus.yml=../../grafana/provisioning/datasources/prometheus.yml
 
   - name: grafana-dashboard-providers
     files:
@@ -75,6 +94,25 @@ configMapGenerator:
   - name: grafana-dashboards
     files:
       - fleet-overview.json=../../grafana/dashboards/fleet-overview.json
+      # B-217. Three of §9's four dashboards were unbuildable rather than
+      # unwritten, because lag, throughput, error rate and the four SLOs are
+      # Prometheus series and there was no Prometheus. This is the second.
+      - pipeline-health.json=../../grafana/dashboards/pipeline-health.json
+
+  # B-207. Prometheus's own configuration, generated rather than written as a
+  # plain ConfigMap in monitoring.yaml specifically so the name carries a
+  # content hash: a plain ConfigMap would let someone edit an alert rule, apply
+  # it, and have nothing happen until the pod next restarted — a silent failure
+  # in the component whose entire job is ending silent failures.
+  #
+  # These two live under deploy/k8s/base/prometheus/ rather than beside the
+  # Grafana files in deploy/grafana/ because Compose has no Prometheus to share
+  # them with yet. When it does, they move to deploy/prometheus/ and this
+  # becomes a `../../prometheus/` path like the ones above.
+  - name: prometheus-config
+    files:
+      - prometheus/prometheus.yml
+      - prometheus/alerts.yml
 
 generatorOptions:
   # The default would add it to everything; the labels: block above already

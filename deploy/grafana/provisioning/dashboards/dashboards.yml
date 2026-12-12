@@ -2,11 +2,24 @@ apiVersion: 1
 
 # Dashboards are files in the repository, not clicks in the UI. A hand-built
 # dashboard does not survive a pod restart and cannot be code-reviewed.
+#
+# B-225. `allowUiUpdates` used to be `true`, which contradicted the sentence
+# above outright: an anonymous Admin (B-201) could rewrite these provisioned
+# dashboards from the browser, the change persisted in Grafana's SQLite until
+# the pod restarted, and `state` is an emptyDir — so the edit vanished on the
+# next rollout with nothing to explain where it went. Worse, with
+# `updateIntervalSeconds: 10` the provisioner re-read the file every ten
+# seconds, so a UI edit and the committed file fought each other.
+#
+# `false` makes Grafana refuse the save with "Dashboard cannot be saved because
+# it is provisioned", which is a legible answer rather than a confusing one.
+# Combined with `"editable": false` in each dashboard JSON, the panel editor is
+# not even offered.
 providers:
   - name: FleetController
     type: file
     updateIntervalSeconds: 10
-    allowUiUpdates: true
+    allowUiUpdates: false
     options:
       path: /var/lib/grafana/dashboards
       foldersFromFilesStructure: false

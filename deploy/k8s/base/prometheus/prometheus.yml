@@ -1,0 +1,218 @@
+# Prometheus scrape configuration.  B-207, docs/TECHNICAL_PLAN.md §9
+#
+# Loaded as a generated ConfigMap from deploy/k8s/base/kustomization.yaml, so
+# the name carries a content hash and editing this file rolls the Prometheus
+# pod. That matters more here than anywhere else in the repo: a plain ConfigMap
+# would let someone edit an alert rule, apply it, and have nothing happen —
+# which is the exact class of silent failure this whole file exists to end.
+#
+# ---------------------------------------------------------------- discovery --
+#
+# `role: pod` scoped to the `fleet` namespace, not `role: endpoints` and not
+# static targets. The reasoning is worth writing down because all three were
+# considered and two of them are wrong here:
+#
+#  * **Static targets against the Services would be incorrect, not merely
+#    inflexible.** `ingest-metrics` and `fleet-api` are ordinary ClusterIP
+#    Services in front of 2-4 and 2 pods, so a scrape of the Service VIP lands
+#    on a kube-proxy-chosen pod each time. Counters are per-process, so
+#    successive scrapes would read unrelated series and every `rate()` would be
+#    garbage — silently, and most plausibly as an alert that never fires.
+#  * **`role: endpoints` would need a Service per target, and the processor has
+#    none at all** (containerPort only, deliberately — see processor.yaml). It
+#    would also need `ingest-metrics` and `fleet-api` made headless.
+#  * **`role: pod` needs no Service, no annotation and no port rename**, finds
+#    every replica individually, and survives both autoscalers without an edit:
+#    KEDA takes the processor 1->6 and the HPA takes ingest 2->4, and a target
+#    list that has to be maintained by hand would be wrong within one scale
+#    event.
+#
+# The cost is the Kubernetes API, i.e. a ServiceAccount and a token. It is a
+# **namespace-scoped Role on `pods` only** (monitoring.yaml), not a ClusterRole,
+# which matters because B-214 notes that the project root CA's private key lives
+# in a Secret in this same namespace: the first RBAC grant written here had to
+# be one that cannot read Secrets. Prometheus is also the only pod in `fleet`
+# that needs the API at all, which is what makes B-206's
+# `automountServiceAccountToken: false` correct everywhere else.
+#
+# Egress to the apiserver needs a NetworkPolicy allowance that this repo's
+# default-deny namespace does not yet have — `networkpolicy.yaml`, not a file
+# this config can fix. Without it every job below discovers nothing and `up`
+# has no series, which `IngestMetricsAbsent` in alerts.yml is written to catch.
+#
+# ------------------------------------------------------------------- scaling --
+#
+# 30 s intervals, from B3's own cost model: 87,552 samples/series/month. At the
+# five app components (no cAdvisor, no kube-state-metrics, no node-exporter —
+# see monitoring.yaml for why) this is roughly 7,500 active series at 50
+# vehicles, of which Envoy's ~1,500 per ingest pod is the largest single term.
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+  external_labels:
+    cluster: fleet
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+# No `alerting:` block. There is no Alertmanager: with no SMTP relay, no webhook
+# and a default-deny egress policy with no internet route, it would have no
+# receiver and would exist only to render a list that `ALERTS{alertstate=
+# "firing"}` already provides to the Pipeline Health dashboard. Add it — and
+# this block — in the same change as the first real receiver.
+
+scrape_configs:
+  # Prometheus itself. Meta-monitoring is not vanity here: a rule that fails to
+  # evaluate is an alert that never fires, which is the same defect class as
+  # B-216's frozen gauge one layer up, and `PrometheusRuleEvaluationFailing` in
+  # alerts.yml is the only thing that can see it.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  # ---------------------------------------------------------------- ingest --
+  # Envoy republishes its own stats and the loopback-bound ingest-api /metrics
+  # on this one port with exact-path routes, so one target carries both. That
+  # is also why the ingest-api container declares no port: it binds 127.0.0.1
+  # and is reachable only from inside the pod's network namespace.
+  - job_name: ingest
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - fleet
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        action: keep
+        regex: ingest
+      # One target per pod rather than one per declared container port: the
+      # envoy container also declares `telemetry` on 8443, which serves mTLS
+      # device traffic and not metrics.
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: drop
+        regex: (Succeeded|Failed)
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+
+  # ------------------------------------------------------------- processor --
+  - job_name: processor
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - fleet
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        action: keep
+        regex: processor
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: drop
+        regex: (Succeeded|Failed)
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+
+  # ----------------------------------------------------------- vehicle-sim --
+  # A-325. These four counters have been exported on 9101 since Stage 0 and
+  # collected by nothing in either environment, which is why
+  # `sim_readings_dropped_total` — the only instrumented loss door in the whole
+  # backpressure chain — has never been read by anything.
+  - job_name: vehicle-sim
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - fleet
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        action: keep
+        regex: vehicle-sim
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: drop
+        regex: (Succeeded|Failed)
+      # The pod name *is* the vehicle id for a sim (sim-car-N), so this label
+      # is the one place in the metrics pipeline where a series can be traced
+      # to a specific car.
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: vehicle_id
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # ------------------------------------------------------------ timescaledb --
+  # The postgres_exporter sidecar. B-211 repointed it at `fleet_exporter`
+  # (pg_monitor, no table data); it reaches Postgres over 127.0.0.1 inside the
+  # pod, which is what lets it do that with no password and no Secret key.
+  - job_name: timescaledb
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - fleet
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        action: keep
+        regex: timescaledb
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: drop
+        regex: (Succeeded|Failed)
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+# Deliberately NOT scraped, each for a reason rather than by omission:
+#
+#  * **fleet-api (8081).** It serves /metrics on the same port as /api/v1, so
+#    **any scrape allowance is also an API allowance** — and B-208's fix has
+#    just deleted the namespace-wide `podSelector: {}` rule on 8081 for exactly
+#    that reason. A Prometheus-scoped rule would be much narrower than what was
+#    deleted, but it would still hand an owner-scoped read of the fleet to the
+#    one pod in this namespace that holds a Kubernetes API token, and it would
+#    require relaxing the assertion that fleet-api has exactly one ingress rule
+#    naming only the two ingress-controller namespaces. The structural fix is
+#    the one ingest.yaml:32-48 already demonstrates — /metrics on its own port
+#    and its own Service — and B3 called the asymmetry between those two files
+#    "the tell". Blocked on that, deliberately, rather than taken now and
+#    remembered later: B-220 is four grants that were purchased for nothing and
+#    never removed. The cost of waiting is `fleet_api_requests_total` and
+#    `fleet_api_query_duration_seconds` going uncollected, and the
+#    corresponding alert rule and panel are **absent rather than present and
+#    permanently silent**, which is the same principle B-216 is about.
+#  * **Grafana (3000).** Same shape, lower value: its policy admits only the
+#    two ingress-controller namespaces on 3000, and `grafana_*` series are not
+#    load-bearing for any finding in this review. Add it with the fleet-api
+#    change if it is ever wanted.
+#
+#  * **NATS (8222).** The monitoring endpoint serves JSON, not Prometheus text,
+#    so it needs `prometheus-nats-exporter` as a sidecar in nats.yaml. Most of
+#    what it would provide is already here: ingest republishes the stream's own
+#    state as `jetstream_stream_bytes`/`jetstream_stream_messages`, which is
+#    what B-103's capacity alert needs, and the consumer's lag arrives from the
+#    processor. The exporter is still worth adding for per-connection and
+#    per-subject detail.
+#  * **cAdvisor, kube-state-metrics, node-exporter.** All three need either
+#    cluster-scoped RBAC or a host-network DaemonSet, and B3's cost model shows
+#    platform series (~150/pod + ~1,300/node) dominating the bill — they are
+#    most of why observability here is regressive. They are also what B-102's
+#    real alert needs: the wall is **state-1's root filesystem**, not a PVC, and
+#    `kubelet_volume_stats_*` is meaningless on local-path. Adding node-exporter
+#    is the single highest-value next step and it is a new DaemonSet, not a
+#    change to this file.
+#  * **cert-manager.** B-202's cert-expiry alert wants
+#    `certmanager_certificate_expiration_timestamp_seconds`, which lives in the
+#    `cert-manager` namespace — a second `namespaces: names` entry plus a Role
+#    there. Worth doing in the same change as B-202's SDS fix.

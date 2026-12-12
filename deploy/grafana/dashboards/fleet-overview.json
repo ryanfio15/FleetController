@@ -1,23 +1,48 @@
 {
   "uid": "fc-fleet-overview",
   "title": "FleetController — Fleet Overview",
-  "description": "Stage 0 acceptance dashboard. Series colour is pinned per vehicle via byName overrides rather than Grafana's index-ordered classic palette, so changing the Vehicle filter never repaints the surviving series. The filter caps at 8 vehicles on purpose: past 8, categorical hue stops carrying identity — facet into small multiples or aggregate instead of cycling colours.",
+  "description": "Stage 0 acceptance dashboard. Series colour is pinned per vehicle via byName overrides rather than Grafana's index-ordered classic palette, so changing the Vehicle filter never repaints the surviving series. The filter caps at 8 vehicles on purpose: past 8, categorical hue stops carrying identity — facet into small multiples or aggregate instead of cycling colours. TWO THINGS TO KNOW BEFORE READING A NUMBER HERE. (1) Every SQL panel carries the owner predicate from fleet-api's queries.py, driven by the hidden `whole_fleet` and `owner` variables — by default whole-fleet, and scoped when an embedding page passes var-whole_fleet=false&var-owner=<uuid>. A URL parameter is not an authorization boundary; the boundary is the read-only `grafana_ro` datasource role plus P3's authentication. (2) The time-series panels read the `readings_1m` continuous aggregate, not raw `readings`, so they show one point per minute and lag live telemetry by up to two minutes. Each panel names the aggregate it uses, chosen so it cannot hide the condition that panel's threshold exists to show.",
   "tags": ["fleetcontroller", "stage-0"],
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 1,
-  "editable": true,
-  "refresh": "5s",
+  "editable": false,
+  "refresh": "30s",
   "style": "dark",
   "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {
+    "refresh_intervals": ["30s", "1m", "5m", "15m", "30m", "1h"]
+  },
   "templating": {
     "list": [
+      {
+        "name": "whole_fleet",
+        "label": "Whole fleet",
+        "description": "B-210. Mirrors fleet-api's `(%(whole_fleet)s OR v.owner_id = %(user_id)s::uuid)`. Defaults to true, which is what the web UI's embed relies on: app.js withholds the frame from the `owner` role entirely and only whole-fleet roles ever load it. An embedding page that wants a scoped view passes var-whole_fleet=false&var-owner=<uuid>.",
+        "type": "textbox",
+        "hide": 2,
+        "query": "true",
+        "current": { "selected": false, "text": "true", "value": "true" },
+        "options": [],
+        "skipUrlSync": false
+      },
+      {
+        "name": "owner",
+        "label": "Owner id",
+        "description": "The owner UUID to scope to when whole_fleet is false. Empty is the safe value: `nullif('', '')::uuid` is NULL, `owner_id = NULL` is NULL, and NULL is not true — so whole_fleet=false with no owner returns ZERO rows rather than every row. Interpolated with :sqlstring, which quotes and escapes, so this is not an injection point; the ::uuid and ::boolean casts reject anything that is not the shape expected, loudly, rather than widening a predicate.",
+        "type": "textbox",
+        "hide": 2,
+        "query": "",
+        "current": { "selected": false, "text": "", "value": "" },
+        "options": [],
+        "skipUrlSync": false
+      },
       {
         "name": "vehicle",
         "label": "Vehicle",
         "type": "query",
         "datasource": { "type": "postgres", "uid": "fc-timescale" },
-        "query": "SELECT vehicle_id FROM vehicles WHERE vehicle_id IN (SELECT DISTINCT vehicle_id FROM readings WHERE ts > now() - INTERVAL '1 hour') ORDER BY vehicle_id",
+        "query": "SELECT vehicle_id FROM vehicles\nWHERE (${whole_fleet:sqlstring}::boolean OR owner_id = nullif(${owner:sqlstring}, '')::uuid)\n  AND vehicle_id IN (SELECT DISTINCT vehicle_id FROM readings_1m WHERE bucket > now() - INTERVAL '1 hour')\nORDER BY vehicle_id",
         "refresh": 1,
         "multi": true,
         "includeAll": false,
@@ -34,9 +59,9 @@
       "id": 1,
       "type": "stat",
       "title": "Ingest rate",
-      "description": "Readings per minute reaching TimescaleDB. At 3 cars × 10 PIDs × 1 Hz this should sit near 1800.",
+      "description": "Readings per minute committed to TimescaleDB, from the processor's own counter rather than from a count(*) over the table it is writing to. At 3 cars × 10 PIDs × 1 Hz this should sit near 1800. Fleet-wide and not owner-scoped — Prometheus has no owner dimension — which is why it is a scalar rate and nothing per-vehicle. The SQL it replaced was `count(*) FROM readings WHERE ts > now() - INTERVAL '5 minutes'`: 10N × 300 rows every 5 s, i.e. 600N rows/s from one open browser tab against the single unreplicated database that was simultaneously absorbing the inserts being counted (B-215, B-104). This panel now costs the database nothing at all. Blank for the first ~60 s after `up`, because a rate needs two scrapes.",
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
-      "datasource": { "type": "postgres", "uid": "fc-timescale" },
+      "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
@@ -55,11 +80,11 @@
       "targets": [
         {
           "refId": "A",
-          "datasource": { "type": "postgres", "uid": "fc-timescale" },
+          "datasource": { "type": "prometheus", "uid": "fc-prometheus" },
           "editorMode": "code",
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT count(*)::float / 5.0 AS \"readings/min\"\nFROM readings\nWHERE ts > now() - INTERVAL '5 minutes';"
+          "expr": "sum(rate(processor_rows_written_total[2m])) * 60",
+          "legendFormat": "readings/min",
+          "range": true
         }
       ]
     },
@@ -67,7 +92,7 @@
       "id": 2,
       "type": "stat",
       "title": "Vehicles reporting",
-      "description": "Distinct vehicles seen in the last 2 minutes. A gap here means a sim is down or buffering.",
+      "description": "Distinct vehicles with a materialised 1-minute bucket in the last 5 minutes. A gap here means a sim is down or buffering. The window is 5 minutes rather than 2 because `readings_1m` lags live telemetry by up to two minutes, so a 2-minute window over the aggregate would read zero on a perfectly healthy fleet. Faster detection lives in the alert rules, not here: `up == 0` on a sim target fires in 2 minutes. Reading the aggregate instead of raw `readings` takes this panel from 10N × 120 rows per refresh to 50N (B-215).",
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -92,7 +117,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count(DISTINCT vehicle_id) AS \"vehicles\"\nFROM readings\nWHERE ts > now() - INTERVAL '2 minutes';"
+          "rawSql": "SELECT count(DISTINCT a.vehicle_id) AS \"vehicles\"\nFROM readings_1m a\nWHERE a.bucket > now() - INTERVAL '5 minutes'\n  AND a.vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid);"
         }
       ]
     },
@@ -100,7 +125,7 @@
       "id": 3,
       "type": "stat",
       "title": "Open alerts",
-      "description": "Unresolved alerts across the fleet. Colour here is the reserved status palette, not a series colour, and always travels with this title as its label.",
+      "description": "Unresolved alerts across the scoped vehicle set. Colour here is the reserved status palette, not a series colour, and always travels with this title as its label.",
       "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -133,7 +158,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count(*) AS \"open\"\nFROM alerts\nWHERE closed_at IS NULL;"
+          "rawSql": "SELECT count(*) AS \"open\"\nFROM alerts\nWHERE closed_at IS NULL\n  AND vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid);"
         }
       ]
     },
@@ -141,7 +166,7 @@
       "id": 4,
       "type": "stat",
       "title": "Fleet distance today",
-      "description": "Sum of completed trip distance since midnight. Populated by the SQL rollup, so it lags live readings by up to 60 s.",
+      "description": "Sum of completed trip distance since midnight, over the scoped vehicle set. Populated by the SQL rollup, so it lags live readings by up to 60 s.",
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -166,7 +191,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT coalesce(sum(distance_km), 0) AS \"km\"\nFROM trips\nWHERE started_at > date_trunc('day', now());"
+          "rawSql": "SELECT coalesce(sum(distance_km), 0) AS \"km\"\nFROM trips\nWHERE started_at > date_trunc('day', now())\n  AND vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid);"
         }
       ]
     },
@@ -174,8 +199,8 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "Vehicle speed",
-      "description": "PID 0x0D. Trip distance is the integral of this series.",
+      "title": "Vehicle speed (1-min avg)",
+      "description": "PID 0x0D, averaged per minute from readings_1m. `avg` is the correct aggregate for this panel rather than a convenience: the panel's meaning is that trip distance is the integral of this series, and the integral of a 1-minute mean equals the integral of the raw samples it was computed from. What is lost is the shape of an individual accelerate/decelerate cycle; what is kept is the distance. Reading the aggregate instead of raw rows takes a 1-hour window from 3,600 rows per vehicle to 60 (B-215, B-104).",
       "gridPos": { "h": 9, "w": 12, "x": 0, "y": 4 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -217,15 +242,15 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT ts AS \"time\", vehicle_id AS metric, value\nFROM readings\nWHERE readings.metric = 'speed'\n  AND vehicle_id IN (${vehicle:sqlstring})\n  AND $__timeFilter(ts)\nORDER BY 1;"
+          "rawSql": "SELECT a.bucket AS \"time\", a.vehicle_id AS metric, a.avg AS value\nFROM readings_1m a\nWHERE a.metric = 'speed'\n  AND a.vehicle_id IN (${vehicle:sqlstring})\n  AND a.vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid)\n  AND $__timeFilter(a.bucket)\nORDER BY 1;"
         }
       ]
     },
     {
       "id": 11,
       "type": "timeseries",
-      "title": "Coolant temperature",
-      "description": "PID 0x05. Dashed bands mark the alert thresholds: 110 °C sustained for 30 s opens a warning, 120 °C opens a critical immediately. Normal operating range is 90–105 °C.",
+      "title": "Coolant temperature (1-min max)",
+      "description": "PID 0x05, per-minute maximum from readings_1m. Dashed bands mark the alert thresholds: 110 °C sustained for 30 s opens a warning, 120 °C opens a critical immediately. Normal operating range is 90–105 °C. `max` rather than `avg` because the thresholds on this panel are upper bounds — a 1-minute mean can sit below 110 while individual samples sat above it, so averaging here would let the chart disagree with the alert that fired. The rule is: pick the aggregate that cannot hide the condition the threshold exists to show.",
       "gridPos": { "h": 9, "w": 12, "x": 12, "y": 4 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -275,7 +300,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT ts AS \"time\", vehicle_id AS metric, value\nFROM readings\nWHERE readings.metric = 'coolant_temp'\n  AND vehicle_id IN (${vehicle:sqlstring})\n  AND $__timeFilter(ts)\nORDER BY 1;"
+          "rawSql": "SELECT a.bucket AS \"time\", a.vehicle_id AS metric, a.max AS value\nFROM readings_1m a\nWHERE a.metric = 'coolant_temp'\n  AND a.vehicle_id IN (${vehicle:sqlstring})\n  AND a.vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid)\n  AND $__timeFilter(a.bucket)\nORDER BY 1;"
         }
       ]
     },
@@ -283,8 +308,8 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "Control module voltage",
-      "description": "PID 0x42. Healthy: ~12.6 V at rest, 13.5–14.7 V with the engine running. Below 13.0 V while running means the charging system, not the battery.",
+      "title": "Control module voltage (1-min min)",
+      "description": "PID 0x42, per-minute minimum from readings_1m. Healthy: ~12.6 V at rest, 13.5–14.7 V with the engine running. Below 13.0 V while running means the charging system, not the battery. `min` rather than `avg` for the mirror image of the coolant panel's reason — this threshold is a lower bound, so the minimum is the aggregate that cannot hide a dip below 12.2 V.",
       "gridPos": { "h": 9, "w": 12, "x": 0, "y": 13 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -334,7 +359,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT ts AS \"time\", vehicle_id AS metric, value\nFROM readings\nWHERE readings.metric = 'module_voltage'\n  AND vehicle_id IN (${vehicle:sqlstring})\n  AND $__timeFilter(ts)\nORDER BY 1;"
+          "rawSql": "SELECT a.bucket AS \"time\", a.vehicle_id AS metric, a.min AS value\nFROM readings_1m a\nWHERE a.metric = 'module_voltage'\n  AND a.vehicle_id IN (${vehicle:sqlstring})\n  AND a.vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid)\n  AND $__timeFilter(a.bucket)\nORDER BY 1;"
         }
       ]
     },
@@ -342,7 +367,7 @@
       "id": 13,
       "type": "table",
       "title": "Open alerts",
-      "description": "Every unresolved alert, fleet-wide — deliberately not filtered by the Vehicle variable. Severity is spelled out as text, so the status colour is never the only cue.",
+      "description": "Every unresolved alert for the scoped vehicle set — deliberately not filtered by the Vehicle variable, which is a display filter rather than an authorisation one. Severity is spelled out as text, so the status colour is never the only cue. This was the panel A-201 was about: with no owner predicate and the dashboard framed on an owner's own vehicle page, it listed every other owner's alerts with their `detail` JSONB beside an API that answered 404 for those same cars.",
       "gridPos": { "h": 9, "w": 12, "x": 12, "y": 13 },
       "datasource": { "type": "postgres", "uid": "fc-timescale" },
       "fieldConfig": {
@@ -378,7 +403,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT opened_at AS \"Opened\",\n       vehicle_id AS \"Vehicle\",\n       kind       AS \"Alert\",\n       severity   AS \"Severity\",\n       CASE WHEN acked_at IS NULL THEN 'no' ELSE 'yes' END AS \"Acked\",\n       detail::text AS \"Detail\"\nFROM alerts\nWHERE closed_at IS NULL\nORDER BY opened_at DESC\nLIMIT 50;"
+          "rawSql": "SELECT opened_at AS \"Opened\",\n       vehicle_id AS \"Vehicle\",\n       kind       AS \"Alert\",\n       severity   AS \"Severity\",\n       CASE WHEN acked_at IS NULL THEN 'no' ELSE 'yes' END AS \"Acked\",\n       detail::text AS \"Detail\"\nFROM alerts\nWHERE closed_at IS NULL\n  AND vehicle_id IN (\n        SELECT vehicle_id FROM vehicles\n         WHERE ${whole_fleet:sqlstring}::boolean\n            OR owner_id = nullif(${owner:sqlstring}, '')::uuid)\nORDER BY opened_at DESC\nLIMIT 50;"
         }
       ]
     }

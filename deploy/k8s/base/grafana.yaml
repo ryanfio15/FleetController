@@ -52,17 +52,91 @@ spec:
           env:
             # Anonymous access, as in Stage 0, so the exit criterion — a reading
             # visible on a panel with no manual steps — stays literally true.
-            # This is a documented gap, not an oversight: the cluster is only
-            # reachable through the bastion tunnel, and Keycloak replaces this
+            # This is a documented gap, not an oversight: Keycloak replaces it
             # in P3 (§7).
+            #
+            # The role is **Viewer**, not Admin (B-201, A-201, B-106). Admin was
+            # the finding: Org Admin over a datasource authenticating as the
+            # Postgres superuser and table owner is arbitrary SQL for an
+            # unauthenticated visitor — `DROP TABLE readings` on an
+            # unreplicated tier whose only recovery is an unrehearsed nightly
+            # dump, `COPY ... FROM PROGRAM` for command execution inside the
+            # timescaledb pod, and a complete bypass of the `owner_id` predicate
+            # that is this project's only authorization mechanism.
+            #
+            # Viewer costs the exit criterion nothing: a panel still renders for
+            # an anonymous browser with no manual steps. What it removes is the
+            # Explore UI, the datasource editor, the dashboard editor and the
+            # provisioning API.
+            #
+            # Be precise about what it does **not** remove, because the comment
+            # it replaced overstated the old posture and this one should not
+            # make the same mistake: in Grafana OSS a Viewer may still POST to
+            # /api/ds/query, which is how dashboards fetch data, and that
+            # endpoint carries `rawSql`. So an anonymous caller who can reach
+            # /grafana at all can still run **read-only** SQL across the schema.
+            # Three things stand between that and the finding: `grafana_ro` has
+            # `pg_read_all_data` and nothing else, so nothing can be written or
+            # dropped; reachability is B-106's NodePort/tunnel problem; and P3's
+            # authentication is what closes it properly. Per-datasource query
+            # permissions are a Grafana Enterprise feature and are not available
+            # here.
             - name: GF_AUTH_ANONYMOUS_ENABLED
               value: "true"
             - name: GF_AUTH_ANONYMOUS_ORG_ROLE
-              value: Admin
+              value: Viewer
             - name: GF_AUTH_BASIC_ENABLED
               value: "false"
+            # Explore and the panel editor are Editor-and-above by default;
+            # this pins that rather than inheriting it, so the one setting that
+            # would quietly hand Explore back to an anonymous visitor has to be
+            # changed here, in review, instead of being absent.
+            - name: GF_USERS_VIEWERS_CAN_EDIT
+              value: "false"
+            # B-221 / A-209's cluster half. ALLOW_EMBEDDING on its own disables
+            # `X-Frame-Options` *and* Grafana's framing CSP outright and is not
+            # scoped to an origin, so any site could frame /grafana — and since
+            # the ingress routes /grafana straight to this Service, the web-ui
+            # nginx's `frame-ancestors 'self'` never touches these responses.
+            # That turned "reachable through the bastion tunnel" into "framable
+            # by any page the operator has open", and a DNS-rebinding attack
+            # against localhost:30080 defeats origin checks entirely.
+            #
+            # ALLOW_EMBEDDING stays true — it is what suppresses the blanket
+            # `X-Frame-Options: deny` that would make the web UI's same-origin
+            # iframe render Grafana's refusal page — and the origin scoping now
+            # comes from Grafana's own CSP instead, which is per-origin where
+            # X-Frame-Options is not.
             - name: GF_SECURITY_ALLOW_EMBEDDING
               value: "true"
+            - name: GF_SECURITY_CONTENT_SECURITY_POLICY
+              value: "true"
+            # Grafana 11's own default template with two edits: `frame-ancestors
+            # 'self'` added (the default template has no frame-ancestors
+            # directive at all, which is why enabling the CSP without replacing
+            # the template would not have fixed B-221), and the external origins
+            # removed — grafana.com from connect-src and the `*` from img-src.
+            # Both can only fail here: the namespace is default-deny egress with
+            # no internet route, so a phone-home or a gravatar fetch is a hang,
+            # not a feature. $NONCE and $ROOT_PATH are substituted by Grafana,
+            # not by a shell or by the kubelet, which only expands `$(VAR)`.
+            - name: GF_SECURITY_CONTENT_SECURITY_POLICY_TEMPLATE
+              value: "script-src 'self' 'unsafe-eval' 'unsafe-inline' 'strict-dynamic' $NONCE;object-src 'none';font-src 'self';style-src 'self' 'unsafe-inline' blob:;img-src 'self' data: blob:;base-uri 'self';connect-src 'self' ws://$ROOT_PATH wss://$ROOT_PATH;manifest-src 'self';media-src 'none';form-action 'self';frame-ancestors 'self';"
+            # Same-origin framing is unaffected by `strict` — the web UI and
+            # Grafana are one origin behind one ingress — so this costs the
+            # embed nothing. Not paired with COOKIE_SECURE on purpose: the
+            # tunnelled hop is plain HTTP (there is no `spec.tls` on the
+            # Ingress, B-106), so a secure-only cookie would be dropped, and
+            # with basic auth disabled and anonymous access on there is no
+            # session cookie to protect in the first place.
+            - name: GF_SECURITY_COOKIE_SAMESITE
+              value: strict
+            - name: GF_SECURITY_DISABLE_GRAVATAR
+              value: "true"
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
             - name: GF_USERS_DEFAULT_THEME
               value: dark
             # Served at /grafana behind ingress-nginx (PDF: routes /, /api,
@@ -73,12 +147,35 @@ spec:
             - name: GF_SERVER_SERVE_FROM_SUB_PATH
               value: "true"
             # Consumed by ${FC_DB_*} in the committed datasource file.
-            - name: FC_DB_USER
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_USER }
+            #
+            # Two changes here, and together they are what actually closes
+            # B-201 rather than narrowing it (A-127, B-211):
+            #
+            # FC_DB_USER is gone. The datasource names `grafana_ro` literally,
+            # because the role is a property of this deployment's privilege
+            # model rather than of its credentials — and leaving a POSTGRES_USER
+            # reference here would keep implying Grafana still connects as the
+            # superuser and table owner, which was the finding.
+            #
+            # FC_DB_PASSWORD is GRAFANA_RO_PASSWORD, **not** POSTGRES_PASSWORD.
+            # Sharing the superuser's password with the read-only role would
+            # have made the split decoration: `$(VAR)` expansion happens in the
+            # kubelet, so the manifest keeps the value in one place, but the
+            # expanded string lives in this container's environment and is
+            # reachable through `kubectl exec env`, /proc/<pid>/environ and any
+            # crash dump. A compromised Grafana could then simply reconnect as
+            # `fleet`. With a distinct key, the worst this pod's environment
+            # yields is `pg_read_all_data`.
+            #
+            # 004 creates the role LOGIN with a NULL password, which this
+            # image's pg_hba.conf accepts over the local socket and loopback but
+            # **not** over the pod network — which is where Grafana connects
+            # from, unlike the postgres-exporter sidecar. So db/migrate.sh must
+            # run `ALTER ROLE grafana_ro PASSWORD` from this same key at
+            # bring-up or this datasource cannot connect at all.
             - name: FC_DB_PASSWORD
               valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_PASSWORD }
+                secretKeyRef: { name: fleet-db, key: GRAFANA_RO_PASSWORD }
             - name: FC_DB_NAME
               valueFrom:
                 secretKeyRef: { name: fleet-db, key: POSTGRES_DB }
