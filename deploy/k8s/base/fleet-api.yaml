@@ -25,6 +25,17 @@ spec:
       targetPort: http
 
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fleet-api
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: fleet-api
+# B-206. See the long note in ingest.yaml.
+automountServiceAccountToken: false
+
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,6 +61,16 @@ spec:
       # collides with it. This service's prefix is `FLEET_` precisely so the
       # collision cannot reach it, and this line is the second lock.
       enableServiceLinks: false
+      serviceAccountName: fleet-api
+      automountServiceAccountToken: false
+      # B-205. uid 10001 is `app` in this image (`USER app` in
+      # services/fleet-api/Dockerfile).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: fleet-api
           image: ghcr.io/ryanfio15/fleetcontroller/fleet-api:dev
@@ -61,25 +82,50 @@ spec:
               value: 0.0.0.0
             - name: FLEET_PORT
               value: "8081"
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_USER }
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_PASSWORD }
             - name: POSTGRES_DB
               valueFrom:
                 secretKeyRef: { name: fleet-db, key: POSTGRES_DB }
-            # Composed from the parts, exactly as processor.yaml does, so the
-            # password lives in one place. Kubernetes expands $(VAR) against
-            # earlier entries in this list.
+            - name: FLEET_API_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: fleet-db, key: FLEET_API_PASSWORD }
+            # ---------------------------------------------------------------
+            # Least privilege for the read path (A-127's sibling; §6.6, §5.3).
             #
-            # §6.6 wants this to be a *non-owner* role with RLS policies doing
-            # the scoping. It is the owning role today, so the scope predicate
-            # in queries.py is the only thing enforcing it — a gap recorded
-            # there rather than papered over here.
+            # This used to compose the DSN from POSTGRES_USER +
+            # POSTGRES_PASSWORD, i.e. connect as `fleet` — the superuser *and*
+            # the owner of every table. §6.6 says in terms that this must not
+            # be the table owner, because an owner bypasses RLS silently, so
+            # the hand-rolled scope predicate in queries.py was the only thing
+            # standing between an `owner` and the whole fleet.
+            #
+            # `fleet_api` is created by db/migrations/004 with SELECT on
+            # vehicles, readings, trips, alerts and dtc_events, plus UPDATE on
+            # `alerts` for the one write this service makes. No INSERT
+            # anywhere, no DELETE, no TRUNCATE, no DDL, nothing on
+            # `rollup_state`. Checked against every statement in queries.py:
+            # the five reads, the ACK `UPDATE alerts ... FROM vehicles`, and
+            # `READYZ = "SELECT 1"`, which needs no privilege at all.
+            #
+            # POSTGRES_USER and POSTGRES_PASSWORD are deliberately no longer
+            # injected into this pod — leaving them would keep the superuser
+            # credential in the container environment, one `kubectl exec env`
+            # away, and let a compromised fleet-api reconnect as `fleet`.
+            #
+            # **The grant is per table, so it does not follow this service
+            # into a new relation.** If the §G6 work repoints SERIES at the
+            # `readings_1m`/`readings_1h` continuous aggregates, `fleet_api`
+            # needs SELECT on them in the same change or the series endpoint
+            # starts answering 503 with `permission denied` in the log.
+            # test_k8s_security.py fails if queries.py reaches a cagg that 004
+            # has not granted. (`grafana_ro` is immune — it holds
+            # pg_read_all_data.) 004's ALTER DEFAULT PRIVILEGES covers *future
+            # tables*, not views created before it ran.
+            #
+            # Composed from the parts, exactly as processor.yaml does, so the
+            # password lives in one place: $(VAR) is expanded by the kubelet,
+            # so `kubectl get -o yaml` renders the literal.
             - name: FLEET_DB_DSN
-              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@timescaledb:5432/$(POSTGRES_DB)
+              value: postgresql://fleet_api:$(FLEET_API_PASSWORD)@timescaledb:5432/$(POSTGRES_DB)
             # True until Keycloak exists (P3). The UI's role switcher is this
             # setting made visible; flipping it to "false" makes every request
             # 401, which is what this deployment should look like the moment
@@ -100,6 +146,31 @@ spec:
               port: http
             initialDelaySeconds: 3
             periodSeconds: 5
+            # A-204's consequence, landing here (raised by A3).
+            #
+            # `timeoutSeconds` defaults to **1**, and /readyz runs a real query
+            # through the pool. A-204 gave every statement a 5 s server-side
+            # `statement_timeout` (settings.statement_timeout_ms), so /readyz
+            # is now allowed to take up to 5 s and still answer 200 — while a
+            # 1 s probe deadline marks the pod NotReady at one second. Under
+            # load that fires on *both* replicas at once and empties the
+            # Service for a database that is merely slow.
+            #
+            # 6 = the statement timeout plus a second of margin, and it must
+            # stay above it; test_k8s_security.py reads both numbers and fails
+            # if the probe deadline drops below the statement timeout.
+            #
+            # The other 5 s in that path — db_pool_timeout_s, the acquire
+            # deadline — is deliberately *not* covered. An exhausted pool is
+            # exactly when this pod should leave the Service, so letting the
+            # probe trip there is the wanted behaviour.
+            #
+            # Note timeoutSeconds > periodSeconds. Kubernetes permits it; one
+            # probe worker runs per container, so the effective interval just
+            # stretches while /readyz is slow. Raising periodSeconds to 10 to
+            # make the pair tidy is a probe-tuning change and belongs to
+            # whoever owns the probe/resource pass, not to this fix.
+            timeoutSeconds: 6
           livenessProbe:
             httpGet:
               path: /healthz
@@ -112,6 +183,13 @@ spec:
               memory: 128Mi
             limits:
               memory: 256Mi
+          # B-205. readOnlyRootFilesystem is affordable because this service
+          # writes no files: responses to the socket, logs to stdout.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
 
 ---
 apiVersion: policy/v1

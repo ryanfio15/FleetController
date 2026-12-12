@@ -25,6 +25,18 @@ spec:
       targetPort: http
 
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: web-ui
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: web-ui
+# B-206. See the long note in ingest.yaml. This pod serves three static files
+# and had an API token mounted into it.
+automountServiceAccountToken: false
+
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,6 +55,28 @@ spec:
         app.kubernetes.io/name: web-ui
     spec:
       enableServiceLinks: false
+      serviceAccountName: web-ui
+      automountServiceAccountToken: false
+      # B-213, the manifest half of CL-6. This was the only workload with a
+      # container securityContext *and* the only one of five services running
+      # as root — the workload that got the most security attention had the
+      # weakest identity.
+      #
+      # uid/gid 101 is the `nginx` user in nginx:1.27-alpine, and it is a
+      # contract with services/web-ui/Dockerfile's `USER 101`: changing one
+      # without the other gives a pod that cannot write its own pid file.
+      # test_k8s_security.py pins the two together.
+      #
+      # fsGroup 101 covers the two emptyDirs below. kubelet creates an emptyDir
+      # 0777, so uid 101 could write them anyway; fsGroup makes that a declared
+      # property rather than a default nobody wrote down.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: nginx
           image: ghcr.io/ryanfio15/fleetcontroller/web-ui:dev
@@ -72,6 +106,14 @@ spec:
             # these two paths and nowhere else, so mounting them as emptyDir is
             # what makes the root filesystem read-only below. Without them the
             # container exits immediately with "Read-only file system".
+            #
+            # /var/run is an Alpine symlink to ../run, which the runtime
+            # resolves when it creates the mount point — so this emptyDir
+            # lands on /run, which is where nginx actually writes nginx.pid and
+            # what the Dockerfile chowns. Both paths stay as they are: A-317
+            # chose `nginx:1.27-alpine` + a chown over
+            # nginxinc/nginx-unprivileged precisely so no new volume was needed
+            # here.
             - name: cache
               mountPath: /var/cache/nginx
             - name: run
@@ -82,11 +124,19 @@ spec:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities:
+              # No `add:` — and that is the B-213 fix. CHOWN, SETUID and SETGID
+              # were here only because the image had no `USER`, so a root
+              # master had to chown the two cache dirs and then drop to the
+              # nginx user itself. A-317 put `USER 101` in the Dockerfile and
+              # moved the chown to build time, so the master starts as 101,
+              # never changes uid, and never chowns anything. Granting the
+              # three back would hand a non-root process the ability to become
+              # any user, which is most of what dropping ALL bought.
+              #
+              # Verified in a throwaway build of the Wave 1 Dockerfile:
+              # uid=101(nginx), `nginx -t` successful, /run/nginx.pid written,
+              # /healthz 200.
               drop: ["ALL"]
-              # nginx's master binds the listener before dropping to the nginx
-              # user. 8080 is unprivileged, so this is not needed to bind — but
-              # the master also chowns the cache dirs, which is.
-              add: ["CHOWN", "SETUID", "SETGID"]
       volumes:
         - name: cache
           emptyDir: {}

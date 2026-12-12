@@ -22,7 +22,59 @@ spec:
   selfSigned: {}
 
 ---
-# Step 2: the root itself. Mirrors make-ca.sh's `fc-root-ca`, 4096-bit, 10 years.
+# Step 2: the root itself. Mirrors make-ca.sh's `fc-root-ca`, 4096-bit.
+#
+# ---------------------------------------------------------------------------
+# B-214: this key is the device identity model, and it lives in `fleet`.
+#
+# `fc-ca-key-pair` is an RSA-4096 private key in the same namespace as all
+# eleven workloads. Possession of it mints a client certificate for any
+# vehicle_id, which is the whole of §7.2's trust story. It was a **ten-year**
+# key with no sub-CA, so there was also no rotation story short of reissuing
+# every device certificate.
+#
+# What changed here, and what deliberately did not:
+#
+# 1. **10y -> 2y, with `rotationPolicy: Always`.** The duration alone is
+#    cosmetic: cert-manager's default `rotationPolicy: Never` reuses the
+#    existing private key on renewal, so a shorter certificate around the same
+#    key caps nothing. Stating `Always` is what makes the two years mean "a
+#    stolen key is useless after two years" instead of "the PEM has a nearer
+#    date on it". Stated rather than left to the installed cert-manager's
+#    default, for the same reason the stream config states its discard policy.
+#
+# 2. **No intermediate.** The textbook fix is a long-lived root plus a
+#    short-lived intermediate that does the day-to-day signing, and it would be
+#    better than this. It is not shipped because its correctness depends on
+#    which certificate cert-manager puts in a leaf Secret's `ca.crt` and
+#    whether it appends the signing chain to `tls.crt` — behaviour that needs a
+#    live cert-manager to confirm, and this review has no cluster. If
+#    `tls.crt` were leaf-only while `ca.crt` held the root, every mTLS
+#    handshake in the system would fail. An unverifiable change to the chain
+#    that authenticates every device is not a change to make on reasoning
+#    alone; it belongs with the first integration environment.
+#
+# 3. **Not moved to a `fleet-pki` namespace as a ClusterIssuer**, which is the
+#    durable answer and is recorded as such. Three reasons it is not done here.
+#    The Phase 1 register already accepts the namespaced-Issuer reasoning in
+#    this file's header as sound, so reversing it is a lead decision rather
+#    than a fixer's. It needs cert-manager's `--cluster-resource-namespace`
+#    flag changed where cert-manager is installed, which is not this file —
+#    and a mismatch there is exactly the confusing "secret not found" the
+#    header warns about. And it needs `issuerRef.kind: ClusterIssuer` on both
+#    Certificates plus the CSI driver annotations in `vehicle-sim.yaml`, which
+#    this change does not own.
+#
+# ⚠ SEQUENCING, which is the part not to lose: a shorter root only helps if
+# the key actually rotates, and a rotated root invalidates every verifier that
+# cached the old one. Envoy caches it — `trusted_ca` is a `filename` data
+# source read once at config load — so the renewal at ~21 months is a total
+# device-ingest outage on the same mechanism as B-202 below. That is survivable
+# only because B-202 already schedules the same outage at day 90, seven times
+# sooner, and the SDS fix named there removes both at once. **Do not treat this
+# duration as safe on its own: it is safe because something worse is in front
+# of it, and when that is fixed this becomes the next cliff.**
+# ---------------------------------------------------------------------------
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -34,11 +86,13 @@ spec:
   subject:
     organizations: [FleetController]
   secretName: fc-ca-key-pair
-  duration: 87600h # 10y
-  renewBefore: 720h # 30d
+  duration: 17520h # 2y, was 87600h (10y) — B-214
+  renewBefore: 2160h # 90d
   privateKey:
     algorithm: RSA
     size: 4096
+    # The line that makes `duration` above a real bound rather than a label.
+    rotationPolicy: Always
   issuerRef:
     name: fc-selfsigned
     kind: Issuer
@@ -65,10 +119,44 @@ spec:
 # security gain — the short-lived certs that matter are the device ones, which
 # live on the client side where the sim re-reads them in place (§7.2).
 #
-# The SANs cover in-cluster callers and localhost. The fabric overlay appends
-# edge-1's address, because on FABRIC the sims deliberately connect over the
-# node network via NodePort rather than through the ClusterIP Service, exactly
-# as a real device would.
+# ⚠ That argument is correct about the daily rollout and wrong about the
+# conclusion (B-202, escalated from ACCEPTED-RISK). A 90-day certificate whose
+# reader never reloads does not avoid a rollout, it defers one — and nothing in
+# this repository performs it. cert-manager rewrites `ingest-server-tls` at day
+# 60 (renewBefore below), the kubelet updates the projected files, Envoy keeps
+# serving the leaf it parsed at startup, and at day 90 **every device TLS
+# handshake fails**. Both ingest probes are `tcpSocket` on 8443, which succeeds
+# at the TCP accept *before* the handshake, so the symptom is a green pod, green
+# probes, `restartCount: 0`, no alert, and a fleet that buffers and then drops
+# at its ring cap. §14's "latency floors" lesson names exactly this class: an
+# expiry that is never an error condition.
+#
+# The fix is not in this file, which is why the dates here are unchanged. Three
+# options, in order of preference:
+#
+#   1. SDS with `watched_directory` on the TLS context in deploy/envoy/envoy.yaml
+#      (that file's own comment already names it as the upgrade path). The only
+#      option that needs no restart at all, and the one A1 filed as A-010.
+#   2. `reloader.stakater.com/auto: "true"` on the ingest Deployment, with a
+#      matching annotation on this Certificate's `secretTemplate`. Needs the
+#      Reloader controller, which is not installed.
+#   3. A cert-expiry alert once Prometheus exists (B-207), which does not fix
+#      it but makes day 60 visible rather than day 90 catastrophic.
+#
+# The SANs cover in-cluster callers and localhost. The fabric overlay
+# **replaces** both lists — kustomize substitutes arrays rather than merging
+# them, so site.yaml restates every name in full and anything added here is
+# dropped on FABRIC. Treat the two files as one list in two places.
+#
+# On FABRIC the sims deliberately connect over the node network via NodePort
+# rather than through the ClusterIP Service, exactly as a real device would,
+# which is why site.yaml adds edge-1's address — and why that list is also the
+# whole of B-107: NodePort 30443 listens on all five nodes, so the platform
+# offers a failover path that the certificate forbids, and recovering from the
+# loss of edge-1 means reissuing this Certificate and restarting every device.
+# Fixing that means templating every node address into site.yaml's
+# `ipAddresses` (fleetctl.py already discovers NODE_CIDR), not changing
+# anything here.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:

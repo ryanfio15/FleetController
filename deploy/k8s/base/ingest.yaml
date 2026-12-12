@@ -48,6 +48,32 @@ spec:
       targetPort: metrics
 
 ---
+# One ServiceAccount per workload (B-206). Every pod in this namespace used the
+# `default` SA with an auto-mounted API token, and not one of them needs the
+# Kubernetes API — so each token was a bearer credential handed to a process
+# that has no use for it, turning any code-execution foothold into an
+# authenticated API client.
+#
+# Two settings, not one, and the duplication is deliberate: the pod spec's
+# `automountServiceAccountToken: false` is what actually stops the projection
+# (it wins over the SA's), while the setting here is what keeps it off for any
+# future pod that names this account and forgets the pod-level line.
+#
+# The point of a *named* account per workload rather than just turning the
+# mount off is blast radius later: the first time someone genuinely needs one
+# thing to list pods, the grant lands on that workload's account instead of on
+# `default`, which every pod in the namespace shares. See the note in
+# namespace.yaml about what a Role in this namespace is near (B-214).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ingest
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: ingest
+automountServiceAccountToken: false
+
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -86,10 +112,46 @@ spec:
       # of it. Nothing here uses them — service discovery is DNS.
       # ---------------------------------------------------------------------
       enableServiceLinks: false
+      serviceAccountName: ingest
+      automountServiceAccountToken: false
+      # Pod-level securityContext carries only what both containers share
+      # (B-205). runAsUser is per container here and nowhere else in this base,
+      # because the two images have different non-root uids: 101 for Envoy's
+      # own `envoy` user, 10001 for the Python image's `app`. Setting a single
+      # pod-level runAsUser would run one of them as a uid its filesystem does
+      # not belong to.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         # ------------------------------------------------------------ envoy --
         - name: envoy
-          image: envoyproxy/envoy:v1.32-latest
+          # Pinned by digest, which is B-212 (CL-5's deployment half).
+          #
+          # This was `envoyproxy/envoy:v1.32-latest`, a tag upstream repoints at
+          # every v1.32.x patch, with `imagePullPolicy` unset. Because the tag
+          # string is not exactly `latest`, Kubernetes defaults the policy to
+          # IfNotPresent — the worst of both: not reproducible (two nodes
+          # joining a month apart run different Envoy builds and `kubectl
+          # describe` cannot tell you which) and not patched (a node that
+          # cached the image at cluster build never re-pulls, so an Envoy CVE
+          # fix never arrives). On the TLS-terminating component of the only
+          # externally reachable port.
+          #
+          # A digest is the only form that is both reproducible and auditable,
+          # and it makes imagePullPolicy moot: there is nothing for a stale
+          # cache to be stale *against*. The tag is kept in front of it purely
+          # so the version is readable here; Kubernetes resolves the digest and
+          # ignores the tag.
+          #
+          # This is the exact image the Phase 0 baseline validated the Envoy
+          # config against (`envoy --version` → 1.32.13/RELEASE/BoringSSL).
+          # Bumping it is a deliberate act: read the upstream release notes,
+          # re-run the config validation, change the digest and the tag
+          # together. Renovate/Dependabot is the right way to be *told* a new
+          # patch exists — A4 owns that as A-318.
+          image: envoyproxy/envoy:v1.32.13@sha256:6bf0d37dd5e8eac4b37effe89a1aec4760f7f2ce860d1fd6af22147eb87a5058
           args: ["-c", "/etc/envoy/envoy.yaml"]
           ports:
             - name: telemetry
@@ -118,6 +180,30 @@ spec:
               memory: 64Mi
             limits:
               memory: 192Mi
+          # B-205. uid 101 is not a new identity for this container — the
+          # image's own /docker-entrypoint.sh already drops to `envoy`
+          # (uid/gid 101) with su-exec. What it does today is *start as root*
+          # to do it, which means a root phase with full default capabilities
+          # in the internet-facing TLS terminator, and nothing asserting the
+          # drop happens. Starting at 101 takes the entrypoint's other branch
+          # (`USERID != 0` → plain `exec`), so the usermod/groupmod/chown step
+          # is skipped and no root phase exists. Envoy's listeners are 8443 and
+          # 9100, both unprivileged, so NET_BIND_SERVICE is not needed either.
+          #
+          # Verified against the pinned image: `id envoy` → uid=101(envoy)
+          # gid=101(envoy), and the entrypoint's root branch is guarded on
+          # `[ "$USERID" = 0 ]`.
+          #
+          # No readOnlyRootFilesystem: restricted PSS does not require it, and
+          # Envoy's hot-restart path uses shared memory whose behaviour under a
+          # read-only rootfs is not something this review could test offline.
+          # The two volumes it does read are already mounted readOnly.
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: envoy-config
               mountPath: /etc/envoy
@@ -180,6 +266,20 @@ spec:
               memory: 128Mi
             limits:
               memory: 256Mi
+          # B-205. uid 10001 is `app` in this image (`USER app` in
+          # services/ingest-api/Dockerfile), so this asserts in the manifest
+          # what was previously only true because of a Dockerfile line nothing
+          # checked. readOnlyRootFilesystem is affordable because the service
+          # writes no files: its only outputs are stdout and NATS. Python's
+          # __pycache__ writes fail silently and are the only thing that even
+          # tries.
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: envoy-config
           configMap:

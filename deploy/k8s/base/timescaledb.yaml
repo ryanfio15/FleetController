@@ -6,6 +6,20 @@
 # what lets the same migration script and the same datasource run unmodified in
 # both environments (§4 rule 1).
 apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: timescaledb
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: timescaledb
+# B-206. See the long note in ingest.yaml. Worth stating here in particular:
+# this is the pod co-resident with the project root CA's Secret, so the token
+# it was mounting by default was mounted next to the one credential whose loss
+# forges every device identity (B-214, namespace.yaml).
+automountServiceAccountToken: false
+
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: timescaledb
@@ -48,16 +62,69 @@ spec:
       # project's SERVICE_-prefixed configuration. See ingest.yaml for the
       # failure they caused.
       enableServiceLinks: false
+      # B-206. This pod does not call the Kubernetes API.
+      serviceAccountName: timescaledb
+      automountServiceAccountToken: false
+      # ----------------------------------------------------------------------
+      # B-205. The database runs as uid 70 with no capabilities, and the uid-0
+      # entrypoint branch is never entered.
+      #
+      # This is the workload the rest of the review expected to be the
+      # exception, so the measurement is worth writing down. The image's
+      # entrypoint *can* start as root — `docker_create_db_directories()`
+      # chowns PGDATA to postgres and `_main()` then does
+      # `exec gosu postgres "$BASH_SOURCE"` — but every one of those steps is
+      # guarded on `[ "$(id -u)" = '0' ]`, under a comment that says in so many
+      # words "# allow the container to be started with `--user`". Started as
+      # 70 it skips the whole branch and runs initdb directly.
+      #
+      # Measured in the pinned image, not reasoned: `--user 70:70 --cap-drop
+      # ALL --security-opt no-new-privileges`, no volume, PGDATA at the
+      # subdirectory below. initdb ran, 000_install_timescaledb.sh and
+      # 001_timescaledb_tune.sh ran, and the final server logged "database
+      # system is ready to accept connections", with zero permission denials.
+      # Inside it: `id` = uid=70(postgres), `/proc/1/status` CapPrm, CapEff and
+      # CapBnd all `0000000000000000`, PGDATA created `drwx------ 70 70`,
+      # `pg_isready` exit 0 — so the readiness probe still works — and
+      # `SELECT version()` answered PostgreSQL 16.6. An earlier attempt at this
+      # measurement failed and was recorded as inconclusive; the cause was Git
+      # Bash rewriting `-e PGDATA=/var/lib/...` into a Windows path, not the
+      # image.
+      #
+      # So no capability is added back. The five the previous draft added
+      # (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID) are exactly the set the
+      # *root* branch needs, which is the branch this pod no longer takes.
+      #
+      # `fsGroup: 70` is what carries this across a real PVC, and it is now
+      # load-bearing rather than belt-and-braces: a local-path mount point
+      # arrives root-owned, and fsGroup is what makes it group-70-writable so
+      # uid 70 can create the pgdata subdirectory. Stage 0 §14 already found
+      # volumes mounting root-owned; a PVC is the same trap with a longer
+      # feedback loop.
+      #
+      # Migrating an EXISTING volume is safe, which is the non-obvious part:
+      # the only thing the old root branch did to PGDATA was chown it *to*
+      # postgres, so a directory left behind by a root-running pod is already
+      # uid-70-owned and 0700. Nothing has to be re-chowned by hand.
+      # ----------------------------------------------------------------------
       securityContext:
         # postgres is uid 70 in this Alpine-based image, not the 999 of the
-        # Debian ones. The entrypoint starts as root and drops privileges
-        # itself, so this is belt-and-braces rather than load-bearing — but
-        # Stage 0 §14 found volumes mounting root-owned, and a PVC is the same
-        # trap with a longer feedback loop.
+        # Debian ones.
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
         fsGroup: 70
+        # Costs nothing and is required by `restricted`: the runtime's own
+        # syscall filter, which this pod ran without entirely (B-205).
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: timescaledb
           image: timescale/timescaledb:2.17.2-pg16
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           ports:
             - name: postgres
               containerPort: 5432
@@ -105,24 +172,66 @@ spec:
         # its own.
         - name: postgres-exporter
           image: quay.io/prometheuscommunity/postgres-exporter:v0.17.1
+          # A Go binary that opens one loopback connection and serves HTTP on
+          # 9187. It writes nothing, mounts no volume and needs no capability
+          # (B-205). The pod's own uid 70 would work too — over loopback the
+          # database role comes from the DSN, not from the OS uid — but this
+          # container is overridden to the uid its own image declares.
+          #
+          # That uid is stated numerically on purpose: the
+          # prometheus-community images end with `USER nobody`, a *name*, and
+          # `runAsNonRoot: true` with a non-numeric image user is rejected by
+          # the kubelet with "container has runAsNonRoot and image has
+          # non-numeric user" — a pod that will not start. 65534 is what
+          # `nobody` resolves to in that image. Unverified locally: this is the
+          # one image in the data tier not already present on this machine, and
+          # this review does not pull images.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           ports:
             - name: metrics
               containerPort: 9187
           env:
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_USER }
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_PASSWORD }
             - name: POSTGRES_DB
               valueFrom:
                 secretKeyRef: { name: fleet-db, key: POSTGRES_DB }
-            # Composed from the three above rather than stored as a fourth
-            # secret key, so the password exists in exactly one place.
-            # Kubernetes expands $(VAR) against earlier entries in this list.
+            # A-127 / B-211: `fleet_exporter`, not POSTGRES_USER.
+            #
+            # This connection used to authenticate as POSTGRES_USER, which is
+            # the bootstrap superuser *and* the owner of every table — so a
+            # metrics scraper held DROP and TRUNCATE on the whole schema, and
+            # its environment carried the database password where
+            # /proc/<pid>/environ, `kubectl exec env` and any crash dump can
+            # read it. Migration 004 creates `fleet_exporter` with pg_monitor
+            # (pg_read_all_settings + pg_read_all_stats + pg_stat_scan_tables)
+            # and CONNECT, and *no privilege on any table* — which is exactly
+            # what postgres_exporter's collectors need, since they read
+            # pg_stat_* and pg_settings rather than application data.
+            #
+            # No password and no fourth Secret key, which is the part worth
+            # knowing: the postgres base image's pg_hba.conf carries
+            # `host all all 127.0.0.1/32 trust`, so a NULL-password LOGIN role
+            # authenticates over loopback with no credential. A2 confirmed that
+            # directly (`psql -h 127.0.0.1 -U fleet_exporter` succeeds). That
+            # is not a new hole — the same `trust` line already handed out the
+            # superuser to anything inside this pod — but it is why repointing
+            # costs one line here and nothing anywhere else.
+            #
+            # ⚠ DEPENDS ON migration 004 reaching the cluster. `migrate.sh`
+            # globs /migrations/*.sql from the `migrations` ConfigMap, and that
+            # ConfigMap is generated from an explicit file list in
+            # deploy/k8s/base/kustomization.yaml which does not yet include
+            # 004 — so on Kubernetes this role does not exist yet and this DSN
+            # cannot connect. Adding 004 to that list is the one line that
+            # makes this (and the processor's fleet_writer DSN, and Grafana's
+            # grafana_ro datasource) work.
             - name: DATA_SOURCE_NAME
-              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@127.0.0.1:5432/$(POSTGRES_DB)?sslmode=disable
+              value: postgresql://fleet_exporter@127.0.0.1:5432/$(POSTGRES_DB)?sslmode=disable
           resources:
             requests:
               cpu: 10m
@@ -136,8 +245,30 @@ spec:
         accessModes: [ReadWriteOnce]
         resources:
           requests:
-            # The number the §6.4 capacity math is against: ~4GB/day raw at 50
-            # cars, which is about five days before the database wedges if the
-            # compression and retention policies are not in place. They are not
-            # optional here.
+            # 20Gi against a steady state of ~9-10 GB, and an advisory number
+            # either way. Both halves of that sentence are corrections.
+            #
+            # This used to read "~4GB/day raw at 50 cars, which is about five
+            # days before the database wedges if the compression and retention
+            # policies are not in place." Two things were wrong with it.
+            #
+            # First, the five-day wedge cannot happen as described (B-102).
+            # local-path is a hostPath bind-mount with no capacity enforcement
+            # — no XFS project quotas by default — so 20Gi is advisory and the
+            # hypertable grows straight past it into the node's filesystem.
+            # The real wall was the node root disk, and its victims were
+            # containerd, the kubelet and every co-tenant at once rather than
+            # one PVC. That is why the guard belongs on *node*
+            # filesystem_avail_bytes rather than PVC utilisation, which is a
+            # meaningless metric on this storage class.
+            #
+            # Second, the policies are no longer absent. Migration 004 adds
+            # compression after 24 h, 7-day retention on `readings`, and the
+            # readings_1m/readings_1h continuous aggregates, which together
+            # bound steady state at roughly 9-10 GB at the 50-car target
+            # instead of growing 3-4 GB/day without limit. So 20Gi is now ~2x
+            # headroom rather than a five-day runway, and the day 12-14
+            # node-filesystem wall B-102 was filed against is gone — provided
+            # 004 actually runs. It does not yet on Kubernetes: see the
+            # DATA_SOURCE_NAME comment above for why.
             storage: 20Gi

@@ -9,3 +9,65 @@ metadata:
     # policies in networkpolicy.yaml select on it, so it is worth being able to
     # see it declared.
     name: fleet
+
+    # --------------------------------------------------------------------
+    # Pod Security Standards (B-205).
+    #
+    # Before this, nothing asserted *anything* about how a pod in this
+    # namespace runs: no admission policy of any kind, and a grep for every
+    # securityContext field across deploy/ returned seven lines. The four
+    # Python services do run as uid 10001, but only because `USER app` is in
+    # their Dockerfiles — an unenforced image-level property. A base-image
+    # change, a rebuilt Dockerfile or a tampered registry tag silently yields
+    # root containers with full default capabilities, and nothing in CI or the
+    # cluster notices.
+    #
+    # `enforce: baseline` first, deliberately. Baseline rejects the things that
+    # are never right here — privileged, hostNetwork/hostPID/hostIPC, hostPath,
+    # hostPorts, capabilities outside its allow-list — and nothing in this
+    # namespace uses any of them, so it is admission control that costs no
+    # rollout. `restricted` additionally demands runAsNonRoot, drop ALL and
+    # seccompProfile on *every* container, which the three containers that
+    # still run as uid 0 (timescaledb, and the two that override that image's
+    # entrypoint with `sh`) would fail at admission — i.e. the whole data tier
+    # would refuse to start.
+    #
+    # `audit: restricted` + `warn: restricted` is how that gap stays visible
+    # rather than forgotten: every `kubectl apply` prints a warning naming each
+    # pod restricted would reject, and the apiserver audit log records it. When
+    # that list is empty, flip enforce to restricted — the `--dry-run=server`
+    # in review/findings-B3.md's verify step is the check.
+    #
+    # No `*-version` labels: unset means `latest`, which is what we want (the
+    # policy should tighten with the cluster, not lag it), and pinning a version
+    # here would silently stop new checks from applying.
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+
+    # --------------------------------------------------------------------
+    # One recorded cost of everything living in `fleet` (B-214), parked here
+    # because this file is where the namespace-wide posture is declared.
+    #
+    # certs.yaml generates the project root CA *in this namespace*: a 10-year
+    # RSA-4096 private key in Secret `fc-ca-key-pair`. Possession of it mints a
+    # client certificate for any vehicle_id for a decade — the entire device
+    # identity model — and there is no sub-CA, so there is no rotation story
+    # short of reissuing every device certificate.
+    #
+    # Nothing can read it today: every pod spec in this base now sets
+    # `automountServiceAccountToken: false` and there is not one Role,
+    # RoleBinding, ClusterRole or ClusterRoleBinding in the repo (B-206). That
+    # is what makes this latent rather than live, and it is also the thing that
+    # is one edit away from changing. **So: the first RBAC grant anyone writes
+    # in this namespace has to be reviewed against a 10-year root key**, and
+    # `get`/`list`/`watch` on `secrets` in `fleet` is never a routine grant.
+    # `tests/unit/test_k8s_security.py` fails if an RBAC object touching
+    # secrets appears in the render, so that review cannot be skipped silently.
+    #
+    # The durable fix is not here and not mine: move the root and the `fc-ca`
+    # Issuer into a dedicated `fleet-pki` namespace as a ClusterIssuer with
+    # `--cluster-resource-namespace=fleet-pki` (or at minimum shorten the root
+    # to 2 years and introduce an intermediate) — `deploy/k8s/base/certs.yaml`.
+    # The namespaced-Issuer reasoning in that file is sound as far as it goes;
+    # this is the cost it does not state.

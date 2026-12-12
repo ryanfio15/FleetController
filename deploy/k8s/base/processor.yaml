@@ -5,6 +5,32 @@
 # affinity. Trips and sustained-condition alerts are SQL on a ticker guarded by
 # an advisory lock, never in-process state (§6.3). Stage 0 proved the claim with
 # three replicas and zero duplicate rows.
+#
+# **There is deliberately no initContainer here, and that is the answer to
+# A-128** (`main.py`'s `pool.open(wait=True, timeout=60)` exiting on a first
+# boot where timescaledb's image pull plus initdb exceeds 60 s, so a healthy
+# cold start on FABRIC is indistinguishable from a failure). A manifest-side
+# mitigation is the wrong fix, twice over. An initContainer polling pg_isready
+# needs a psql, which means pulling the 400 MB timescaledb image into this pod
+# purely to wait — and the pull is the very thing being waited on, so it makes
+# the window it is covering wider. And either form only moves the crash: a
+# fixed timeout raised to 120 s is the same defect with a different constant,
+# and the fleet-api instance of exactly this (A-206) was fixed in code with
+# `open(wait=False)` plus readiness, which is the precedent. The fix belongs in
+# `services/stream-processor/app/main.py`: retry with backoff instead of
+# exiting. Nothing in this file can make a healthy first boot look healthy.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: processor
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: processor
+# B-206. See the long note in ingest.yaml; this workload is the one that makes
+# the case, because it is the component downstream of untrusted device input.
+automountServiceAccountToken: false
+
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,6 +54,18 @@ spec:
       # project's SERVICE_-prefixed configuration. See ingest.yaml for the
       # failure they caused.
       enableServiceLinks: false
+      serviceAccountName: processor
+      automountServiceAccountToken: false
+      # B-205. uid 10001 is `app` in this image (`USER app` in
+      # services/stream-processor/Dockerfile). Asserted here rather than left
+      # as an unenforced image-level property, which is what a rebuilt
+      # Dockerfile or a tampered tag could silently change.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: processor
           image: ghcr.io/ryanfio15/fleetcontroller/stream-processor:dev
@@ -41,19 +79,54 @@ spec:
           env:
             - name: PROCESSOR_NATS_URL
               value: nats://nats:4222
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_USER }
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: fleet-db, key: POSTGRES_PASSWORD }
+            # ---------------------------------------------------------------
+            # Least privilege for the write path: A-127, and the processor's
+            # share of B-201/B-211.
+            #
+            # This used to compose the DSN from POSTGRES_USER +
+            # POSTGRES_PASSWORD — i.e. connect as `fleet`, which is the
+            # superuser *and* the owner of every table. The component
+            # immediately downstream of untrusted device input therefore held
+            # DROP, TRUNCATE, DELETE and `ALTER TABLE ... DISABLE ROW LEVEL
+            # SECURITY` on all of them, with the same credential as migrate and
+            # pg-backup. §5.3 documents that hazard for the API and nothing
+            # scheduled a role for the processor.
+            #
+            # `fleet_writer` is created by db/migrations/004 with exactly the
+            # verbs main.py and rollup.py issue: SELECT on vehicles,
+            # SELECT/INSERT on readings, SELECT/INSERT/UPDATE on trips, alerts,
+            # dtc_events and rollup_state, plus the two BIGSERIAL sequences. No
+            # DELETE, no TRUNCATE, no DDL, no ownership. A2 ran every statement
+            # the processor issues as that role and confirmed both halves:
+            # a pass completes, and TRUNCATE/DELETE/ALTER are refused.
+            #
+            # **POSTGRES_USER and POSTGRES_PASSWORD are deliberately no longer
+            # injected into this pod.** Leaving them would make the whole change
+            # cosmetic: the superuser credential would still be sitting in the
+            # container environment, one `kubectl exec env` or /proc/<pid>/environ
+            # away, and a compromised processor could simply reconnect as
+            # `fleet`.
+            #
+            # REQUIRED CO-REQUISITE, or this pod cannot authenticate: 004
+            # creates the role with a NULL password, which the timescaledb
+            # image's pg_hba.conf accepts only over the local socket and
+            # loopback — this is a network hop, so it hits the
+            # `scram-sha-256` line. The password has to be set at bring-up
+            # (`ALTER ROLE fleet_writer PASSWORD ...` in db/migrate.sh, from
+            # FLEET_WRITER_PASSWORD, which migrate-job.yaml now passes it); a
+            # migration cannot carry a password without committing a secret.
             - name: POSTGRES_DB
               valueFrom:
                 secretKeyRef: { name: fleet-db, key: POSTGRES_DB }
+            - name: FLEET_WRITER_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: fleet-db, key: FLEET_WRITER_PASSWORD }
             # Composed from the parts so the password lives in one place.
-            # Kubernetes expands $(VAR) against earlier entries in this list.
+            # Kubernetes expands $(VAR) against earlier entries in this list,
+            # in the kubelet — so `kubectl get -o yaml` renders the literal
+            # $(FLEET_WRITER_PASSWORD) and the value is stored exactly once.
             - name: PROCESSOR_DB_DSN
-              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@timescaledb:5432/$(POSTGRES_DB)
+              value: postgresql://fleet_writer:$(FLEET_WRITER_PASSWORD)@timescaledb:5432/$(POSTGRES_DB)
             - name: LOG_LEVEL
               value: INFO
           # Detects a dead listener, which is honestly most of what a probe can
@@ -72,6 +145,13 @@ spec:
               memory: 192Mi
             limits:
               memory: 384Mi
+          # B-205. readOnlyRootFilesystem is affordable because this service
+          # writes no files at all — rows go to Postgres, logs to stdout.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
 
 ---
 # KEDA.  Settings lifted from §10 unchanged.

@@ -1,10 +1,24 @@
 # Nightly logical backup.  docs/TECHNICAL_PLAN.md §6.4, §10
 #
 # This exists because the data tier is a single point of failure by design:
-# nats-0 and timescaledb-0 pin to state-1 with local-path volumes, and the
-# project's redundancy story is JetStream replay rather than database
-# replication. Losing state-1 means restoring from here, so the restore needs
-# rehearsing before it is needed, not during.
+# timescaledb-0 pins to state-1 with a local-path volume, and the project's
+# redundancy story is JetStream replay rather than database replication. Losing
+# state-1 means restoring from here, so the restore needs rehearsing before it
+# is needed, not during.
+#
+# Which is why this must not be ON state-1 (B-101, CRITICAL). It was: the
+# CronJob carried `nodeSelector: tier=state` to save a network hop, and
+# local-path's WaitForFirstConsumer then bound this PVC on the same node and
+# the same physical disk as the database, so the one failure the backup exists
+# to cover destroyed every copy of it at the same moment. The documented 24 h
+# RPO was not 24 h, it was infinite. The CronJob is pinned `tier: pipeline` in
+# deploy/k8s/overlays/fabric/placement.yaml and the dump crosses the node
+# network, which is the trade this file's comment used to decline.
+#
+# Still not off-cluster: a slice-wide loss takes the database and the dumps
+# together. The §11 P8 restore drill is only a test of this if it is run with
+# state-1 *stopped* rather than with the database dropped — the drill as
+# written passes without ever removing the node.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -14,7 +28,26 @@ spec:
   accessModes: [ReadWriteOnce]
   resources:
     requests:
+      # Holds 8 dumps at peak, not 7: the `find -mtime +7 -delete` below runs
+      # *after* the new dump is written, which is the correct order (never
+      # delete the old copy before the new one exists) and means the volume
+      # must carry one extra. With migration 004's compression and 7-day
+      # retention the database is bounded at ~9-10 GB, so a `-Fc` dump is a
+      # low single-digit GB and 8 of them fit with room. Note this is a
+      # local-path volume on a 40 GB pipeline worker rather than state-1's
+      # 100 GB, so the headroom here is now the smaller of the two numbers.
       storage: 20Gi
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pg-backup
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: pg-backup
+# B-206. See the long note in ingest.yaml.
+automountServiceAccountToken: false
 
 ---
 apiVersion: batch/v1
@@ -26,12 +59,50 @@ metadata:
     app.kubernetes.io/name: pg-backup
 spec:
   schedule: "17 3 * * *"
+  # `Forbid` is right — two concurrent pg_dumps of the same database compete
+  # for the same locks and the same volume — but on its own it is also how this
+  # CronJob stops running without producing an error (B-012). A job that never
+  # exits is never "completed", so `Forbid` suppresses every subsequent run,
+  # `failedJobsHistoryLimit` never increments, and nothing fails loudly. The
+  # first anyone would learn of it is during the restore drill, or the real
+  # restore. §10 and §12 accept the single-node data tier explicitly *because*
+  # this CronJob exists, and a remediation that can silently stop is not
+  # sufficient to carry an accepted risk of that size.
+  #
+  # The two deadlines below are what make `Forbid` safe. They are not
+  # belt-and-braces: each covers a failure the other does not.
   concurrencyPolicy: Forbid
+  # Without this, a cluster down across many windows accumulates missed
+  # schedules, and past 100 the controller gives up on the CronJob entirely
+  # with "Cannot determine if job needs to be started: too many missed start
+  # times" — i.e. the backup stops for good after ~100 days of downtime rather
+  # than resuming. One hour: a run that cannot start within an hour of 03:17
+  # should wait for tomorrow rather than collide with the day's traffic.
+  startingDeadlineSeconds: 3600
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 2
+      # The hard bound on a hung dump, and the only one that actually works.
+      #
+      # pg_dump takes an ACCESS SHARE lock on every table and can block
+      # indefinitely behind a conflicting one — and since migration 004 that is
+      # no longer hypothetical: TimescaleDB's compression policy runs hourly
+      # and its retention policy daily, and both take exclusive locks on
+      # chunks. Without a deadline the Job just stays Running.
+      #
+      # Note B-012's other prescription — `-c statement_timeout=1800000` on the
+      # dump's connection — is INERT, verified against this exact image:
+      # `strings $(command -v pg_dump)` in timescale/timescaledb:2.17.2-pg16
+      # contains `SET statement_timeout = 0`, `SET lock_timeout = 0` and
+      # `SET idle_in_transaction_session_timeout = 0`, which pg_dump issues in
+      # its own session setup *after* any PGOPTIONS are applied. So a
+      # statement_timeout passed in cannot survive. `--lock-wait-timeout` below
+      # is the supported lever, because pg_dump sets lock_timeout from that
+      # flag after it zeroes it; and this deadline is what bounds everything
+      # the flag does not cover.
+      activeDeadlineSeconds: 3600
       template:
         metadata:
           labels:
@@ -42,11 +113,39 @@ spec:
           # failure they caused.
           enableServiceLinks: false
           restartPolicy: OnFailure
+          # B-206. This pod does not call the Kubernetes API.
+          serviceAccountName: pg-backup
+          automountServiceAccountToken: false
+          # ------------------------------------------------------------------
+          # B-205. This shares the timescaledb image but not its constraints:
+          # it runs `pg_dump`, which is a *client*. Nothing here needs uid 0,
+          # so unlike the database (whose entrypoint must start as root to
+          # chown PGDATA before dropping privileges) this one can be pinned
+          # non-root outright, which is the distinction that kept it off the
+          # root-by-design list.
+          #
+          # Measured: every binary this command uses — pg_dump 16.6, date, du,
+          # find, sh — ran clean in the pinned image under
+          # `--user 70:70 --cap-drop ALL --security-opt no-new-privileges`.
+          #
+          # uid 70 is `postgres` in this Alpine-based image (not the 999 of the
+          # Debian ones), and fsGroup 70 is what makes the backup PVC writable
+          # by it.
+          # ------------------------------------------------------------------
           securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
             fsGroup: 70
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: pg-backup
               image: timescale/timescaledb:2.17.2-pg16
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
               env:
                 - name: POSTGRES_USER
                   valueFrom:
@@ -64,7 +163,16 @@ spec:
                   out="/backup/fleet-$(date -u +%Y%m%dT%H%M%SZ).dump"
                   # -Fc for pg_restore's selective restore, which is what makes
                   # a partial recovery possible rather than all-or-nothing.
+                  #
+                  # --lock-wait-timeout: fail after 60 s of waiting for a table
+                  # lock instead of blocking behind 004's compression or
+                  # retention policy until the Job deadline. A loud nightly
+                  # failure that `failedJobsHistoryLimit` records is strictly
+                  # better than an hour of Running followed by DeadlineExceeded,
+                  # and tomorrow's run is unaffected because `Forbid` only
+                  # suppresses while a job is live.
                   pg_dump -h timescaledb -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+                          --lock-wait-timeout=60s \
                           -Fc -f "$out"
                   echo "wrote $out ($(du -h "$out" | cut -f1))"
                   # Keep a week. The PVC is finite, and a backup job that fills

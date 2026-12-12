@@ -32,6 +32,26 @@
 # `location` per path and nginx matches the longest prefix, so `/api` and
 # `/grafana` win over `/` regardless of how this list is sorted. Worth knowing
 # before anyone "fixes" the ordering.
+#
+# Prometheus is deliberately NOT routed here, and this is the file where that
+# decision belongs because this file is what "published to users" means (B-207).
+# Prometheus has no authentication of any kind and its query API accepts
+# arbitrary PromQL, so a `/prometheus` path would recreate the exact shape of
+# B-201 one tier over — an unauthenticated query console on the published
+# surface. Grafana reaches it in-cluster as a second datasource; a human reaches
+# it with `kubectl -n fleet port-forward svc/prometheus 9090`, which requires a
+# kubeconfig and is therefore already authenticated.
+#
+# Two further notes on what this file does *not* do, both of them B-106 and
+# neither of them fixable here alone:
+#
+#  * There is no `spec.tls`, so the tunnelled hop is plaintext in-cluster.
+#    Adding it needs a server certificate from the project CA, which is
+#    certs.yaml's to issue.
+#  * `/grafana` reaches Grafana directly, bypassing the web-ui nginx entirely —
+#    so none of that config's security headers apply to it. That is why
+#    `frame-ancestors 'self'` for Grafana is set on Grafana itself, in
+#    grafana.yaml, rather than at a proxy that is not in this path.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

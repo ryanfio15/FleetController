@@ -26,6 +26,19 @@ spec:
       targetPort: metrics
 
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sim-car
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: vehicle-sim
+# B-206. See the long note in ingest.yaml. Worth singling out at 50 replicas:
+# this was 50 pods each holding an API token, and the sims are the workload a
+# compromised device certificate gets you closest to.
+automountServiceAccountToken: false
+
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -56,10 +69,22 @@ spec:
       # pods is called `sim-car`, so this is live ammunition here too. See
       # ingest.yaml for the failure they caused.
       enableServiceLinks: false
+      serviceAccountName: sim-car
+      automountServiceAccountToken: false
       securityContext:
         # The image's `app` user. The CSI volume below is told the same number,
         # so the mounted key is readable without making it world-readable.
         fsGroup: 10001
+        # B-205. fsGroup was the only securityContext field here, which left
+        # the uid itself resting on `USER app` in the Dockerfile — and fsGroup
+        # only does anything for a process that is *not* root, so the intent
+        # was always non-root. uid/gid 10001 is `app` in the image, the same
+        # number the CSI volume's fs-group attribute already carries.
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: vehicle-sim
           image: ghcr.io/ryanfio15/fleetcontroller/vehicle-sim:dev
@@ -105,6 +130,26 @@ spec:
               memory: 64Mi
             limits:
               memory: 128Mi
+          # B-205. readOnlyRootFilesystem deserves a note here, because this is
+          # the one service with a write path in it: the Compose-only ordinal
+          # claim (`identity.py:resolve_vehicle_id`) creates
+          # /identity/sim-car-N.claim. It is unreachable under Kubernetes —
+          # SIM_VEHICLE_ID is set from the fieldRef above, and that is the
+          # function's first early return — and the §6.5 store-and-forward
+          # buffer is in memory, not on disk (A-306).
+          #
+          # So the coupling is: **this field and the SIM_VEHICLE_ID fieldRef
+          # stand or fall together.** Deleting the fieldRef used to make the
+          # sim fall through to the Compose claim path; now it makes it exit
+          # with EROFS on `/identity`. That is the better failure — a pod in
+          # a StatefulSet must take its identity from its ordinal, not race
+          # 49 siblings for one — but it is a change of symptom, so it is
+          # written down rather than discovered.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: tls
               mountPath: /tls

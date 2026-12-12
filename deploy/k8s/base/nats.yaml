@@ -1,13 +1,29 @@
 # NATS JetStream — the durable buffer.  docs/TECHNICAL_PLAN.md §6.2
 #
 # Single replica by design (PDF Chapter 2: "nats StatefulSet, 1"). The
-# redundancy story in this architecture is JetStream's replay, not clustering —
-# see §10 on the data tier being a deliberate single point of failure.
+# redundancy story in this architecture is JetStream's replay, not clustering.
+#
+# §10 calls the data tier "a deliberate single point of failure", and that is
+# still true of the *database*. It is no longer true of this StatefulSet in the
+# way the sentence used to mean, and leaving the old wording here would make
+# the comment contradict the manifest. What changed (B-105): nats and
+# timescaledb used to share state-1 and therefore one local-path filesystem,
+# which made the replay story circular — JetStream's file store did its IO on
+# the device the database was already queued behind, so the buffer degraded in
+# proportion to the degradation it exists to survive, with no damping. nats now
+# pins to `tier: pipeline` (deploy/k8s/overlays/fabric/placement.yaml) and no
+# longer shares a disk with the thing it buffers for.
+#
+# So: still one replica, still a SPOF for *availability* of the buffer, and
+# losing its node still stalls ingestion. What it is no longer is a SPOF shared
+# with the database, which is the only property the accepted risk in §10 was
+# ever priced against.
 #
 # The TELEMETRY stream itself is not declared here. ingest-api creates it
 # idempotently at startup (services/ingest-api/app/main.py), which keeps the
 # topology beside the code that depends on it and means there is no init Job to
-# sequence.
+# sequence. Everything about a *stream* — max_bytes, discard policy, deny_purge
+# — lives there; everything about the *server* lives in the ConfigMap below.
 apiVersion: v1
 kind: Service
 metadata:
@@ -29,6 +45,143 @@ spec:
     - name: monitor
       port: 8222
       targetPort: monitor
+
+---
+# Server configuration.  B-209 (authorization), B-102 (store cap).
+#
+# This replaces the `-js -sd /data -m 8222` argv the StatefulSet used to carry.
+# The three listeners it set are restated verbatim below, so the server starts
+# the same way; what the file adds is the two things argv cannot express.
+#
+# 1. AUTHORIZATION. nats-server was running with no authorization block at all:
+#    anything with a route to 4222 could subscribe to every vehicle's
+#    telemetry, publish forged readings on `TELEMETRY.*`, or send
+#    `$JS.API.STREAM.DELETE.TELEMETRY` and delete the buffer outright. The only
+#    control was a NetworkPolicy, and networkpolicy.yaml's own header says what
+#    is wrong with that being the only one: "kind's default CNI may not enforce
+#    NetworkPolicy at all, in which case everything here silently passes and
+#    proves nothing." The durable-replay story is this architecture's entire
+#    redundancy claim and it had one enforcement point.
+#
+#    What this block is, precisely, and what it is not. It is NOT
+#    authentication: `no_auth_user` maps every credential-less connection onto
+#    the `fleet` user, so no client needs changing and anyone who can reach
+#    4222 is still *someone*. It is a capability bound on that someone. Real
+#    authentication means two users with passwords from the `fleet-db`-style
+#    Secret and `INGEST_NATS_URL`/`PROCESSOR_NATS_URL` composed from
+#    secretKeyRefs — ingest publish-only on `TELEMETRY.>`, processor
+#    subscribe + `$JS.API.>` — which needs the two workload manifests and the
+#    Compose file, none of which this file owns. Filed accordingly.
+#
+#    Deny-list rather than allow-list, deliberately. An allow-list has to
+#    enumerate every `$JS.API.*` subject two JetStream clients use across
+#    create/update/consumer/ack/inbox flows, and one omission is a runtime
+#    permissions violation on a path nothing offline can exercise. A deny-list
+#    of the destructive subjects leaves every legitimate operation untouched by
+#    construction, and the subjects below are ones nothing in this repository
+#    publishes to. Verified against nats-server 2.10.29 over the wire:
+#    `TELEMETRY.sim-car-0` and `$JS.API.STREAM.CREATE.TELEMETRY` get PONG,
+#    `$JS.API.STREAM.DELETE.TELEMETRY` gets
+#    `-ERR 'Permissions Violation for Publish to ...'`.
+#
+#    `$JS.API.STREAM.PURGE.>` is deliberately NOT denied. TELEMETRY already
+#    carries `deny_purge=True` at the stream level (ingest-api/app/main.py),
+#    which is both stronger and a documented one-way door, while the DLQ
+#    deliberately keeps purge available because draining it by hand is how it
+#    is meant to be emptied. Denying purge here would silently revoke that.
+#
+# 2. A STORE CAP. local-path is a hostPath bind-mount with no capacity
+#    enforcement, so the 5Gi below is advisory and the real wall is the node
+#    filesystem (B-102). `max_file_store` is the one place in the data tier
+#    where that is fixable in config rather than by alerting, because
+#    JetStream enforces its own accounting. The arithmetic, which is the whole
+#    point of writing the number down: TELEMETRY max_bytes 4 GiB + TELEMETRY_DLQ
+#    max_bytes 256 MiB = 4.25 GiB of declared streams; the cap is 4.5 GiB,
+#    leaving 256 MiB for JetStream's own metadata and index files and 512 MiB
+#    of slack inside the 5Gi claim. Hitting the cap is not a new failure mode:
+#    the stream's `discard: new` already turns a refused publish into ingest's
+#    503 + Retry-After, which the sims honour.
+#
+# The monitoring endpoint on 8222 cannot be authenticated — nats-server has no
+# auth for /varz, /connz or /jsz — so restricting who may read the full stream
+# topology stays a NetworkPolicy question (B-209's second half, in
+# networkpolicy.yaml, where the 8222 rule's two-element `from` list is an OR
+# that currently admits every pod in the namespace).
+#
+# Two known costs of this living inline here rather than in a committed
+# `deploy/nats/nats.conf` read by both base/kustomization.yaml's
+# configMapGenerator and the Compose bind-mount, the way deploy/envoy/envoy.yaml
+# already is: (a) Compose's nats keeps the posture A-301 left it with — no
+# authorization, bound to 127.0.0.1 only — so the two environments differ in
+# broker hardening until that file exists; (b) a literal ConfigMap carries no
+# content hash, so editing this does not roll nats-0 the way editing a
+# generated one would. Both are two lines in files this change does not own.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nats
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: nats
+# B-206. See the long note in ingest.yaml.
+automountServiceAccountToken: false
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nats-config
+  namespace: fleet
+  labels:
+    app.kubernetes.io/name: nats
+data:
+  nats.conf: |
+    # Listeners: exactly the `-js -sd /data -m 8222` this file replaces.
+    port: 4222
+    http_port: 8222
+
+    jetstream {
+      store_dir: "/data"
+      # 4.5 GiB. See the arithmetic in the comment above this ConfigMap.
+      max_file_store: 4831838208
+    }
+
+    authorization {
+      users = [
+        {
+          user: fleet
+          permissions {
+            publish {
+              deny: [
+                # Deletes the buffer. Not covered by any stream-level flag,
+                # and the one operation whose blast radius is the whole
+                # accepted-risk argument in §10.
+                "$JS.API.STREAM.DELETE.>",
+                # Deletes individual messages. `deny_delete` is not set on
+                # either stream, so this is reachable; nothing here uses it.
+                "$JS.API.STREAM.MSG.DELETE.>",
+                # Overwrites a stream from a snapshot. Nothing takes snapshots.
+                "$JS.API.STREAM.RESTORE.>",
+                # Resets the processor's durable delivery state.
+                "$JS.API.CONSUMER.DELETE.>",
+                "$JS.API.ACCOUNT.PURGE.>",
+                # No system account is configured, so this is defence against
+                # one being added later without revisiting these rules.
+                "$SYS.>"
+              ]
+            }
+            subscribe {
+              deny: ["$SYS.>"]
+            }
+          }
+        }
+      ]
+    }
+
+    # Every connection arrives without credentials today and is mapped onto
+    # the user above. Replacing this with per-service credentials is the
+    # authentication half, and needs the client manifests.
+    no_auth_user: fleet
 
 ---
 # Stable DNS for the StatefulSet (PDF: "Headless Services give StatefulSets
@@ -75,12 +228,55 @@ spec:
       # project's SERVICE_-prefixed configuration. See ingest.yaml for the
       # failure they caused.
       enableServiceLinks: false
+      # B-206. This pod does not call the Kubernetes API.
+      serviceAccountName: nats
+      automountServiceAccountToken: false
+      # ------------------------------------------------------------------
+      # B-205. The nats image declares no `USER`, so this container ran as
+      # uid 0 with the full default capability set around a port that, until
+      # the ConfigMap above, accepted unauthenticated JetStream admin calls.
+      # nats-server needs no privilege at all: both its ports are above 1024,
+      # it reads one read-only ConfigMap, and it writes only to its PVC.
+      #
+      # uid 1000 rather than the image's `nobody` (65534): a stated uid is what
+      # `fsGroup` has to agree with for the JetStream store to be writable, and
+      # 65534 is conventionally the *unprivileged-and-unowned* uid, which is
+      # the wrong thing to own a durable volume.
+      #
+      # Measured, not assumed — nats:2.10-alpine booted from the rendered
+      # config under `--user 1000:1000 --cap-drop ALL
+      # --security-opt no-new-privileges`: `/healthz` returned
+      # `{"status":"ok"}`, `/varz` reported the JetStream store limit, and the
+      # server log contained zero errors.
+      #
+      # ⚠ `fsGroup` is load-bearing on an EXISTING volume. It applies group
+      # ownership on mount, so a store directory created by the previous
+      # root-running pod becomes group-readable but stays uid-0-owned — fine
+      # for local-path, which creates the directory mode 0777, but the first
+      # restart after this change is the moment to check `nats-0` logs rather
+      # than assume.
+      # ------------------------------------------------------------------
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: nats
           image: nats:2.10-alpine
-          # Identical to the Compose command, so the stream behaves the same in
-          # both environments.
-          args: ["-js", "-sd", "/data", "-m", "8222"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          # The ConfigMap above restates the `-js -sd /data -m 8222` Compose
+          # still passes, so the server comes up with the same listeners and
+          # the same store directory; it adds the authorization block and the
+          # JetStream store cap that argv cannot express. Stream behaviour is
+          # unchanged in both environments — that is a property of
+          # ingest-api's StreamConfig, not of this line.
+          args: ["-c", "/etc/nats/nats.conf"]
           ports:
             - name: client
               containerPort: 4222
@@ -111,6 +307,13 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: config
+              mountPath: /etc/nats
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: nats-config
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -118,8 +321,16 @@ spec:
         accessModes: [ReadWriteOnce]
         resources:
           requests:
-            # Sized against the stream's own max_bytes of 4GB (§6.2). The
-            # headroom is deliberate, not a coincidence.
+            # 5Gi against 4.25 GiB of declared streams — TELEMETRY's 4 GiB
+            # max_bytes (§6.2) plus TELEMETRY_DLQ's 256 MiB, which landed with
+            # the dead-letter stream and shares this one file store. The
+            # original comment here called the margin against 4 GiB
+            # "deliberate headroom": it is now 15%, which is a margin rather
+            # than headroom, and the honest statement is that `max_file_store`
+            # in the ConfigMap above — not this number — is what bounds the
+            # store, because local-path enforces no capacity at all (B-102).
+            # This claim is what the node's filesystem alert should be sized
+            # against on whichever pipeline node it binds to.
             storage: 5Gi
         # storageClassName is deliberately unset: kind defaults to `standard`
         # and RKE2 to `local-path`, and in both cases the default is the one we

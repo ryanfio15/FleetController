@@ -242,14 +242,38 @@ spec:
               kubernetes.io/metadata.name: kube-system
       ports:
         - { protocol: TCP, port: 8081 }
-    # Metrics, in-namespace only. /metrics shares the API's port, so this is
-    # also the rule that lets a neighbouring pod reach /api/v1 directly — the
-    # Ingress is a published route, not a boundary. The boundary is the role
-    # check, and it applies identically on both paths.
-    - from:
-        - podSelector: {}
-      ports:
-        - { protocol: TCP, port: 8081 }
+    # ---------------------------------------------------------------------
+    # There was a second rule here, and deleting it is B-208.
+    #
+    # It allowed `podSelector: {}` — every pod in this namespace — to reach
+    # 8081, on the stated grounds that "the Ingress is a published route, not a
+    # boundary. The boundary is the role check, and it applies identically on
+    # both paths." The role check did not hold: fleet-api's identity fell back
+    # to `default_role`, and that default was `admin`, so a header-less GET
+    # from vehicle-sim, grafana or web-ui was authorized over the whole fleet
+    # (A-203, confirmed by A3 and recorded here as the flow-matrix verdict
+    # because the justification was in this file).
+    #
+    # A-203 has since been fixed — the credential-less caller resolves to
+    # `owner` and the one write is gated on `Caller.verified` — so this is
+    # defence in depth now rather than a live bypass. It still goes, because
+    # the rule was *bought for nothing*: it exists so a Prometheus can scrape
+    # /metrics on the shared API port, and there is no Prometheus (B-207).
+    #
+    # When B-207 lands, do **not** restore the rule as it was. Add:
+    #
+    #     - from:
+    #         - podSelector:
+    #             matchLabels:
+    #               app.kubernetes.io/name: prometheus
+    #       ports:
+    #         - { protocol: TCP, port: 8081 }
+    #
+    # and prefer moving /metrics onto its own port and Service, the way
+    # ingest.yaml:32-48 already does for exactly this reason — the asymmetry
+    # between the two files was the tell. While /metrics shares 8081, any
+    # scrape allowance is also an /api/v1 allowance.
+    # ---------------------------------------------------------------------
   egress:
     - to:
         - podSelector:
