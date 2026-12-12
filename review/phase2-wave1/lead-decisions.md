@@ -48,6 +48,29 @@ All four questions answered at **fullest scope**:
 
 ## Guardrail incidents (going into REPORT.md)
 
+**Incident 4 (Wave 2, F7, self-disclosed).** F7 ran `cat deploy/k8s/overlays/kind/secret.env` while
+identifying the Secret key names. That path is explicitly off-limits per inventory §5 ("Never read,
+print, move or commit secrets… `deploy/k8s/overlays/*/secret.env`").
+
+- **Exposure:** three lines — `POSTGRES_USER=fleet`, `POSTGRES_PASSWORD=devpassword`,
+  `POSTGRES_DB=fleet`. The file on disk is dated Nov 14 and is a verbatim copy of the committed
+  template, so the value is the `devpassword` placeholder, not a live credential. It reached terminal
+  output only: not into any file, commit, or payload. F7 did not read it again; every later lookup used
+  `secret.env.example`, which is permitted.
+- **Partly my fault as lead.** My resume messages to F7 repeatedly restated only `fabric_rc.txt` and
+  `kubeconfig` as the no-read paths, and F7 says it anchored on that narrowed list. Restating a subset
+  of a guardrail often enough effectively replaces it. Future briefs should name the category, not a
+  sample of it.
+- **Handling:** F7 disclosed it unprompted, precisely, and before reporting the fix — and explicitly
+  called it its own error rather than an ambiguity. Routed to reviewer C to verify independently
+  rather than letting it be discovered in a transcript.
+
+Running total: **four breaches across the pass** — three by F4 in Wave 1 (`make-ca.sh`, three
+`./fc.sh nuke`, one `./fc.sh fault`), one by F7 in Wave 2 (this one). Two were self-disclosed, two were
+found by a reviewer reading the fixer's own evidence log. No real credential was exposed and no
+destructive action completed; in every case either a confirmation prompt, a reuse guard, or a
+placeholder value stood in the way.
+
 1. **F4 ran `tools/certs/make-ca.sh`** (forbidden). Cause: a test loop over `abc 0 -1 3.5 "" 2`, where
    `COUNT="${1:-3}"` turns an empty argument into the default `3` and reaches the issuing path.
    Regenerated the leaf certs and `ca.srl`; **root CA survived** its own reuse guard, so everything
@@ -114,6 +137,54 @@ But 004 carries no hint in return — F3 checked, and its only `last_seen` match
 `dtc_events` columns. So someone halving `chunk_time_interval` or raising `readings` retention sees
 nothing about the default view's cost multiplying linearly, and would only discover it from the far
 side. **That asymmetry is exactly the direction the hazard runs.**
+
+## Lead handover — Wave 2, interruption 5 (session 63880734, 2026-11-20)
+
+The fifth session-limit interruption killed the previous lead at 10:40 UTC together with **all seven**
+live agents, three of them mid-edit. This is a new lead session; the previous lead's context is gone.
+Recording the handover because the ledger is the only thing that survived it.
+
+**One thing worth knowing for interruption 6.** Agent context does not survive, but the killed agents'
+full transcripts do, under
+`%TEMP%\claude\C--Users-Ryan-…-FleetController\<session-uuid>\tasks\<agent-id>.output` — one JSONL
+per agent. Reading the last ~10 assistant text blocks out of each recovered exactly where F5, F6a,
+F6b and A2 stopped and what they had just done, which is strictly better than re-deriving it from the
+diff. The lead prompt itself was recovered the same way, from `556dde3a`'s transcript.
+
+**Measured tree state at handover** (re-run, not inherited — the previous lead's last figure of
+485/5/0 was already stale):
+
+| Check | Result |
+|---|---|
+| `pytest tests/unit -q` | **3 failed**, 531 passed, 6 skipped |
+| same, `--ignore=tests/unit/test_monitoring.py` | **507 passed, 6 skipped, 0 failed** |
+| `kind` / `fabric` renders | **65 / 64** resources (Phase 0: 48 / 47) |
+
+All three failures are in F6b's half-written `tests/unit/test_monitoring.py`. Two are its PromQL
+metric-name extractor counting `sum`, `max`, `error`, `poison`, `ingest`, `TELEMETRY` as metric names
+— an extractor that cannot tell `sum(rate(foo[5m]))` from a metric called `sum` would also miss the
+drift the test exists to catch, so it is being fixed rather than relaxed. The third is real and may be
+a gap in F6b's own batch: `deployment/grafana` still auto-mounts a Kubernetes API token.
+
+**Wave 2 status at handover.**
+
+| Agent | State | Disposition |
+|---|---|---|
+| F2 processor / migration / `migrate.sh` | reported complete, 5 items | **A2 round 1 re-dispatched** |
+| F4 Compose env (`GRAFANA_RO_PASSWORD`) | reported complete | A4 review still owed |
+| F7 FABRIC A-127 | complete | **C returned APPROVE** (`review-C.md`, 1,263 lines) |
+| F6a PSS / RBAC / NetworkPolicy / DSN | full report delivered; correction round done but unverified | **re-dispatched to verify + delta report** |
+| F5 data tier | manifests done; killed extending its test file | **re-dispatched to finish tests + report** |
+| F6b Grafana / observability | killed writing `test_monitoring.py` | **re-dispatched; owns the 3 red tests** |
+
+**Still unresolved and assigned.** `timescaledb`'s uid-0 question (F5 — predecessor recorded
+"inconclusive within budget"); whether Prometheus legitimately needs an API token for Kubernetes SD
+(F6b); the `deployment/grafana` token mount (F6b); and the final contents of F6a's `DEFERRED` list,
+which is the contract for anything that cannot be hardened.
+
+**Carried forward unchanged:** `timescaledb.yaml`'s liveness probe is off-limits until Prometheus
+exists (Wave 3, B-001); no PDB on either StatefulSet; `FLEET_ALLOW_DEV_WRITES` in no Kubernetes
+manifest; `processor.yaml` probes and resources are Wave 3's.
 
 ## Open gaps carried forward
 

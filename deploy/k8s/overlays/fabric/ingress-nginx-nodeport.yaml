@@ -9,6 +9,20 @@
 #    `ingress-controller: [ingress-nginx]`, which fleetctl.py writes — without
 #    it nothing below matches anything in the cluster.
 #
+#    VERSION INVARIANT for item 1 — this whole file is only meaningful on RKE2
+#    v1.36.x. The pin that guarantees that is `Config.rke2_version` in
+#    `deploy/fabric/fleetctl.py`, currently `v1.36.7+rke2r1`. RKE2 v1.37
+#    REMOVED standalone `ingress-controller: [ingress-nginx]`. On v1.37+
+#    rke2-server does not merely ignore the setting — it exits 1 on every
+#    start with `level=fatal msg="ingress-nginx is no longer supported as a
+#    standalone ingress controller, ..."`, so the cluster never comes up and
+#    this HelmChartConfig never gets a chart to reconfigure. The invariant has
+#    two ends: if that pin is ever raised, this file has to be re-expressed
+#    for traefik in the same change. The full fatal text, the slice this was
+#    verified on, and why migrating to traefik was considered and rejected are
+#    all on `Config.rke2_version`'s block comment in
+#    `deploy/fabric/fleetctl.py`.
+#
 # 2. The chart then deploys a DaemonSet on hostPorts 80/443. The PDF's Services
 #    table specifies NodePort 30080, reached through the FABRIC bastion tunnel,
 #    so the packaged component is reconfigured rather than replaced: RKE2

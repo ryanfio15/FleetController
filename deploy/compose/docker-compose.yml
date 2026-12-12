@@ -57,6 +57,25 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
+      # migrate runs as the owner — it has to, to CREATE and GRANT — and it is
+      # also the only thing that can give the least-privilege roles a password:
+      # db/migrations/004 creates them LOGIN with a NULL password on purpose,
+      # because a migration is checked into git and a password in one is a
+      # committed secret. db/migrate.sh issues
+      # `ALTER ROLE fleet_writer PASSWORD :'pw'` from this variable. Without it
+      # here the role exists, has no password, and the processor's connection
+      # over the compose network fails scram with nothing explaining why.
+      # Same variable names as the cluster's Secret keys, so the two
+      # environments cannot drift apart again in a subtler way.
+      #
+      # migrate.sh degrades gracefully when one is absent — it logs
+      # "no password supplied for <role>, leaving it unset" and exits 0 — so a
+      # missing variable here does **not** fail the migration. It fails later,
+      # quietly, in whichever service authenticates as that role: an empty
+      # Grafana panel or a processor that cannot connect, with the cause two
+      # containers away.
+      FLEET_WRITER_PASSWORD: ${FLEET_WRITER_PASSWORD}
+      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD}
     volumes:
       - ../../db/migrations:/migrations:ro
       - ../../db/migrate.sh:/migrate.sh:ro
@@ -122,7 +141,36 @@ services:
       migrate: {condition: service_completed_successfully}
     environment:
       PROCESSOR_NATS_URL: nats://nats:4222
-      PROCESSOR_DB_DSN: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}
+      # `fleet_writer`, not ${POSTGRES_USER}. The processor is the component
+      # directly downstream of untrusted device input, and as the superuser and
+      # table owner it held DROP, TRUNCATE and ALTER on every table it writes —
+      # the same credential as migrate and pg-backup. db/migrations/004 creates
+      # fleet_writer with exactly the verbs rollup.py and the inserts need.
+      #
+      # Mirrors deploy/k8s/base/processor.yaml deliberately. The privilege
+      # split existed in Kubernetes only, which is the drift §4 rule 2 exists
+      # to prevent: with Compose holding every permission, the first person to
+      # reproduce a processor permissions bug locally could not reproduce it.
+      #
+      # **POSTGRES_USER and POSTGRES_PASSWORD are deliberately absent from this
+      # service.** A superuser credential the processor cannot read is one it
+      # cannot leak.
+      #
+      # The password is real and necessary here. A2 established that the base
+      # image's pg_hba.conf trusts NULL-password LOGIN roles over the local
+      # socket and 127.0.0.1/32 — but this is neither. The processor is a
+      # *different container* dialling `timescaledb:5432` across the compose
+      # network, so it matches the entrypoint's catch-all
+      # `host all all all scram-sha-256` (verified by reading
+      # docker-entrypoint.sh in timescale/timescaledb:2.17.2-pg16, which appends
+      # exactly that line) and must present a credential. The loopback shortcut
+      # applies to the postgres_exporter sidecar in the cluster, not here.
+      #
+      # No default on purpose: an empty password fails the handshake with a
+      # clear FATAL rather than connecting with reduced rights. If an .env from
+      # before this line gives you `password authentication failed for user
+      # "fleet_writer"`, add FLEET_WRITER_PASSWORD from .env.example.
+      PROCESSOR_DB_DSN: postgresql://fleet_writer:${FLEET_WRITER_PASSWORD}@timescaledb:5432/${POSTGRES_DB}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     # Ephemeral host port, not a fixed one: this deployment is the KEDA scaling
     # target, so it has to be scalable locally too. Find a replica's metrics
@@ -243,15 +291,32 @@ services:
       # bare /d/... path now redirects.
       GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s:%(http_port)s/grafana/"
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
-      FC_DB_USER: ${POSTGRES_USER}
-      FC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      # FC_DB_USER is gone, matching deploy/k8s/base/grafana.yaml:154. The
+      # datasource names `grafana_ro` literally rather than reading a variable,
+      # because the one thing that has to be true of this connection — that it
+      # is not the table owner — must not be undoable by a stray value in a
+      # `.env`.
+      #
+      # FC_DB_PASSWORD is GRAFANA_RO_PASSWORD, **not** POSTGRES_PASSWORD. The
+      # datasource authenticates as `grafana_ro`, so handing it the owner's
+      # password would simply fail scram — and the panel would be empty with
+      # nothing saying why. Same reasoning as the processor's fleet_writer
+      # above: Grafana is its own container dialling timescaledb across the
+      # compose network, so pg_hba's `host all all all scram-sha-256` applies
+      # and the NULL password migration 004 leaves on the role is not usable.
+      # (The postgres_exporter sidecar in the cluster reaches Postgres over
+      # 127.0.0.1 and is covered by the `trust` lines, so it needs no key at
+      # all — that shortcut is not available here.)
+      FC_DB_PASSWORD: ${GRAFANA_RO_PASSWORD}
       FC_DB_NAME: ${POSTGRES_DB}
     # Anonymous + Admin is a documented, deliberate Stage 0 tradeoff (§3/§7,
     # remediated in P3). Publishing it on every host interface was not: Admin
-    # includes datasource editing, and the Postgres datasource below carries
-    # FC_DB_USER/FC_DB_PASSWORD, so the datasource query proxy was arbitrary SQL
-    # against the fleet database for anyone on the subnet. Binding to loopback
-    # preserves the exit criterion exactly and does not wait for P3.
+    # includes datasource editing, so the datasource query proxy let anyone on
+    # the subnet run queries against the fleet database. That is now bounded by
+    # `grafana_ro`'s `pg_read_all_data` — every row, read-only, rather than the
+    # owner's arbitrary SQL — but "read the entire fleet database" is still not
+    # something to publish on a café LAN. Binding to loopback preserves the
+    # exit criterion exactly and does not wait for P3.
     ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
     volumes:
       - ../grafana/provisioning:/etc/grafana/provisioning:ro

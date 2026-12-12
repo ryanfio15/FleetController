@@ -6,6 +6,7 @@
     python deploy/fabric/fleetctl.py keys        mint/renew the bastion key
     python deploy/fabric/fleetctl.py status      where everything stands
     python deploy/fabric/fleetctl.py kubeconfig  (re-)fetch the kubeconfig
+    python deploy/fabric/fleetctl.py ssh-config  verify both keys, write ~/.ssh/config
     python deploy/fabric/fleetctl.py tunnel      the SSH tunnels, for a browser
     python deploy/fabric/fleetctl.py renew       extend the slice lease
     python deploy/fabric/fleetctl.py reset       tear RKE2 down, keep the slice
@@ -35,6 +36,8 @@ price of nothing.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -78,6 +81,20 @@ KUBECTL_REQUEST_TIMEOUT = "60s"  # kubectl's own default is 0 == forever
 KUSTOMIZE_TIMEOUT = 120
 DEPS_TIMEOUT = 1800  # ./fc.sh k8s-deps pulls and waits on three charts
 
+# The RKE2 installer, retried in the remote shell (see rke2_install_command).
+# The download it fronts is ~100MB from GitHub per node and a mid-transfer reset
+# is a normal testbed event, not a cluster problem.
+INSTALL_ATTEMPTS = 3
+INSTALL_RETRY_DELAY = 20
+
+# One bound for the whole retry loop, not per attempt -- node.execute() takes a
+# single timeout and the loop runs inside it. It has to be at least the sum of
+# what it allows, or the wall clock fires mid-retry and reports a hang where
+# there was a legible curl failure. Same reasoning as ROLLOUT_WALL_TIMEOUT.
+INSTALL_WALL_TIMEOUT = (
+    INSTALL_ATTEMPTS * INSTALL_TIMEOUT + (INSTALL_ATTEMPTS - 1) * INSTALL_RETRY_DELAY
+)
+
 # Rollout verification (C-002). The wall clock has to exceed the value handed to
 # `kubectl rollout status --timeout=`, or the subprocess bound fires first and
 # reports a hang where there was a legible timeout.
@@ -110,7 +127,50 @@ class Config:
     site: str | None = None  # None = let fablib pick one with capacity
     image: str = "default_ubuntu_22"
     network_name: str = "fabnet"
-    rke2_version: str = ""  # "" = the installer's stable channel
+    # PINNED DELIBERATELY. An empty string here means the RKE2 installer's
+    # `stable` channel, and that floating channel is the bug, not a
+    # convenience: `stable` is now v1.37.3+rke2r1, and RKE2 v1.37 REMOVED
+    # support for the standalone `ingress-controller: [ingress-nginx]` setting
+    # that `install_server` in this file writes into the server config. The
+    # result was that rke2-server exited 1 on EVERY start, logging this single
+    # fatal line (wrapped here, exact text):
+    #
+    #   level=fatal msg="ingress-nginx is no longer supported as a standalone
+    #   ingress controller, please use traefik. Using ingress-nginx in dual
+    #   mode for migration is still supported. See
+    #   https://docs.rke2.io/reference/ingress_migration for more information."
+    #
+    # systemd restarted it roughly 87 times and `up` died at the
+    # `sudo systemctl enable --now rke2-server` call. Note what this means:
+    # the breakage arrived with NO change in this repository at all. The
+    # channel moved under us.
+    #
+    # INVARIANT: the `ingress-controller:` block that `install_server` writes
+    # in deploy/fabric/fleetctl.py REQUIRES a v1.36.x pin. Raising this default
+    # without first re-expressing that block reintroduces the fatal above on
+    # every node, with no repository-side symptom until `up` is run.
+    #
+    # The pin is also what makes `up` reproducible: with a floating channel,
+    # two runs of the same commit install different Kubernetes versions.
+    #
+    # v1.36.7+rke2r1 is VERIFIED on a real FABRIC slice: all five nodes came up
+    # Ready on v1.36.7+rke2r1 with correct tier labels -- cp-1 control, edge-1
+    # edge, state-1 state, worker-1 and worker-2 pipeline. It is the head of
+    # the v1.36 channel per https://update.rke2.io/v1-release/channels.
+    #
+    # DELIBERATELY NOT DONE: migrating to traefik. Considered and rejected for
+    # now; v1.36 is a parking spot, not a permanent home. To adopt traefik,
+    # both of these would have to be re-expressed for it: the project's one
+    # Ingress (`ingressClassName: nginx`) and the NodePort reshaping in
+    # deploy/k8s/overlays/fabric/ingress-nginx-nodeport.yaml. And kind, which
+    # installs upstream ingress-nginx, would diverge from FABRIC unless it
+    # moved too -- parity between the two is the exact property the fabric
+    # overlay exists to preserve. Per the fatal's own link, v1.37 still
+    # supports ingress-nginx in "dual mode for migration"; that is the
+    # migration path if someone takes it.
+    #
+    # The --rke2-version flag in this file's main() still overrides this.
+    rke2_version: str = "v1.36.7+rke2r1"
     # The one copy of the lease length. It is passed to Slice.submit as
     # lease_in_hours and reused by `renew`; --lease-days overrides both. Leaving
     # it unpassed is not "14 days" but FABRIC's own 24-hour default, which
@@ -229,7 +289,7 @@ def die(msg: str, hint: str = "") -> NoReturn:
 # Local prerequisites
 # --------------------------------------------------------------------------- #
 
-# fablib reads these from ~/.fabric_rc or the environment. They are listed here
+# fablib reads these from the rc file or the environment. They are listed here
 # so a missing one is reported by name up front, rather than as an opaque
 # failure three minutes into a slice submission.
 REQUIRED_VARS = [
@@ -242,15 +302,126 @@ REQUIRED_VARS = [
 ]
 
 
+# Where the credential bundle lives.
+#
+# The portal hands out a self-contained tree -- an rc file plus the .fabric/
+# and .ssh/ directories its paths point into -- and that tree is kept out of
+# the repository. By default it is a sibling of the checkout:
+#
+#   Workspace/
+#     FleetController/        <- this repository (ROOT)
+#     fabric/                 <- the bundle (FABRIC_HOME)
+#       .fabric/fabric_rc
+#       .fabric/id_token.json
+#       .ssh/slice_key, ...
+#
+# so moving the checkout does not move the credentials and nothing secret ends
+# up tracked. FABRIC_HOME overrides the location of the bundle and FABRIC_RC
+# the rc file inside it; both are honoured if exported.
+FABRIC_HOME_DIRNAME = "fabric"
+
+# Relative to a bundle directory, in search order.
+FABRIC_RC_NAMES = (".fabric/fabric_rc", "fabric_rc", ".fabric_rc")
+
+# Values under these keys are filenames, so a relative or $HOME-relative one is
+# resolved against the bundle directory rather than left for Path() to read
+# literally. Everything else is copied through verbatim.
+PATH_VAR_SUFFIXES = ("_LOCATION", "_FILE", "_DIR")
+
+# $VAR / ${VAR}, the only substitution the rc parser performs.
+_VAR_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
+
+
+def fabric_home_candidates() -> list[Path]:
+    """Directories that may hold the credential bundle, in search order."""
+    candidates = []
+    override = os.environ.get("FABRIC_HOME")
+    if override:
+        candidates.append(Path(override).expanduser())
+    candidates += [
+        ROOT.parent / FABRIC_HOME_DIRNAME,  # sibling of the checkout
+        ROOT / FABRIC_HOME_DIRNAME,  # inside it, if someone put it there
+        Path.home(),  # the portal's own default, ~/.fabric_rc
+    ]
+    # Preserve order, drop duplicates (ROOT.parent == home is possible).
+    seen: set[Path] = set()
+    unique = []
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique
+
+
+def find_fabric_rc() -> tuple[Path, Path] | tuple[None, None]:
+    """Locate the rc file and the bundle directory its paths are relative to.
+
+    Returns (rc, fabric_home), or (None, None) if no rc file was found. An
+    explicit FABRIC_RC wins; its bundle directory is inferred from where it
+    sits, so FABRIC_RC=.../fabric/.fabric/fabric_rc still resolves that file's
+    $HOME/.ssh/... paths to .../fabric/.ssh/...
+    """
+    explicit = os.environ.get("FABRIC_RC")
+    if explicit:
+        rc = Path(explicit).expanduser()
+        if not rc.is_file():
+            die(
+                f"FABRIC_RC points at a file that does not exist: {rc}",
+                "Unset FABRIC_RC to search the default locations instead.",
+            )
+        home = rc.parent.parent if rc.parent.name == ".fabric" else rc.parent
+        return rc, home
+
+    for home in fabric_home_candidates():
+        for name in FABRIC_RC_NAMES:
+            rc = home / name
+            if rc.is_file():
+                return rc, home
+    return None, None
+
+
+def expand_rc_value(key: str, value: str, fabric_home: Path) -> str:
+    """Expand one rc value the way sourcing the file in bash would.
+
+    `load_fabric_rc` does not run a shell, and the portal's rc file writes
+    every path as $HOME/..., so without this the four characters "$HOME" reach
+    Path() verbatim and the file check fails naming a filename with a dollar
+    sign in it. HOME (and USERPROFILE) expand to the *bundle* directory rather
+    than the real home, because that is the tree the rc file's paths describe;
+    any other $VAR comes from the environment.
+    """
+
+    def substitute(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        if name in ("HOME", "USERPROFILE"):
+            return str(fabric_home)
+        return os.environ.get(name, match.group(0))
+
+    value = _VAR_RE.sub(substitute, value)
+
+    if not key.endswith(PATH_VAR_SUFFIXES):
+        return value
+
+    if value.startswith("~"):
+        # ~ is this bundle, for the same reason $HOME is.
+        value = str(fabric_home) + value[1:]
+    path = Path(value)
+    if not path.is_absolute():
+        path = fabric_home / path
+    return str(path)
+
+
 def load_fabric_rc() -> None:
-    """Source ~/.fabric_rc into the environment if it has not been already.
+    """Source the bundle's rc file into the environment, if not already set.
 
     fablib picks this file up on its own in a Jupyter kernel, but a plain
     `python fleetctl.py` in a terminal does not, which is the single most
-    common reason this works in a notebook and not here.
+    common reason this works in a notebook and not here. Values already
+    exported in the shell win over the file.
     """
-    rc = Path(os.environ.get("FABRIC_RC", Path.home() / ".fabric_rc"))
-    if not rc.is_file():
+    rc, fabric_home = find_fabric_rc()
+    if rc is None or fabric_home is None:
         return
     for line in rc.read_text().splitlines():
         line = line.strip()
@@ -260,7 +431,10 @@ def load_fabric_rc() -> None:
         if "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        os.environ.setdefault(key, expand_rc_value(key, value, fabric_home))
+    os.environ.setdefault("FABRIC_HOME", str(fabric_home))
     info(f"loaded {rc}")
 
 
@@ -307,11 +481,20 @@ def check_local(require_kubectl: bool = True) -> None:
 
     missing = [(k, why) for k, why in REQUIRED_VARS if not os.environ.get(k)]
     if missing:
+        searched = "\n".join(
+            f"  {home / name}"
+            for home in fabric_home_candidates()
+            for name in FABRIC_RC_NAMES
+        )
         die(
             f"{len(missing)} FABRIC setting(s) not set",
             "\n".join(f"{k:32s} {why}" for k, why in missing)
-            + "\n\nPut them in ~/.fabric_rc (the portal generates one for you), or"
-            "\nexport them in this shell. See deploy/fabric/README.md.",
+            + "\n\nThese come from the credential bundle's rc file (the portal"
+            "\ngenerates one for you), or from this shell's environment."
+            "\n\nNo rc file was found. Searched, in order:\n"
+            + searched
+            + "\n\nSet FABRIC_HOME to the bundle directory, or FABRIC_RC to the"
+            "\nrc file itself. See deploy/fabric/README.md.",
         )
 
     for key in (
@@ -349,6 +532,39 @@ def ensure_home_env() -> None:
     home = os.environ.get("USERPROFILE") or str(Path.home())
     os.environ["HOME"] = home
     info(f"HOME was unset; using {home} (fablib reads it at import time)")
+
+
+def normalize_fablib_ssh_paths() -> None:
+    """Rebuild fablib's ssh_config path with the platform's own separator.
+
+    fablib computes its defaults with f-strings in the body of its Constants
+    class -- DEFAULT_WORK_DIR = f"{os.environ['HOME']}/work" -- so on Windows a
+    backslashed HOME meets hardcoded forward slashes in the middle and `check`
+    reports
+
+        Bastion SSH Config File   C:\\Users\\Ryan/work/fabric_config/ssh_config
+        SSH Command Line          ssh -i ... -F C:\\Users\\Ryan/work/...
+
+    while every path that came from the rc file prints fully backslashed.
+    DEFAULT_FABRIC_SSH_COMMAND_LINE concatenates the same mixed path, which is
+    why both rows show it.
+
+    Both values are settable from the environment, and fablib ranks the
+    environment above its own defaults, so computing the identical path through
+    pathlib is enough -- no patching of fablib, and no change to *where*
+    anything is written: this is the same directory fablib would have used.
+
+    Win32 accepts either separator, so ssh works either way. The reason to fix
+    it is that the printed command is one a reader copies and runs.
+    """
+    ssh_config = Path(os.environ["HOME"]) / "work" / "fabric_config" / "ssh_config"
+    os.environ.setdefault("FABRIC_BASTION_SSH_CONFIG_FILE", str(ssh_config))
+    os.environ.setdefault(
+        "FABRIC_SSH_COMMAND_LINE",
+        "ssh -i {{ _self_.private_ssh_key_file }}"
+        f" -F {ssh_config}"
+        " {{ _self_.username }}@{{ _self_.management_ip }}",
+    )
 
 
 def patch_windows_tempfile() -> None:
@@ -406,7 +622,8 @@ def patch_windows_tempfile() -> None:
 
 
 def import_fablib():
-    ensure_home_env()
+    ensure_home_env()  # has to precede the import: Constants reads HOME in its body
+    normalize_fablib_ssh_paths()  # depends on HOME, so after ensure_home_env
     patch_windows_tempfile()
     try:
         from fabrictestbed_extensions.fablib.fablib import FablibManager
@@ -471,6 +688,47 @@ def _split_rc(raw: str) -> tuple[str, int | None]:
         return text, None
 
 
+# Shell keywords and assignments that cannot start a command here. See
+# check_executable_first.
+_NOT_A_PROGRAM = ("while", "until", "for", "if", "case", "{", "(", "!")
+
+
+def check_executable_first(cmd: str) -> None:
+    """Reject a command whose first token is not something exec-able.
+
+    fablib does not pass what it is given to a shell as-is. It prepends a
+    prefix, textually (fablib/node.py):
+
+        command = f"sudo timeout --foreground -k 10 {timeout} {command}\\n"
+
+    so `timeout` execs the first token. A shell assignment or keyword there
+    produces
+
+        timeout: failed to run command 'status=0': No such file or directory
+
+    and then the rest of a multi-line command still runs -- but unprivileged,
+    because the `sudo` was consumed by the line that failed. That combination
+    is why this is worth a guard rather than a comment: the symptom appears on
+    a later line, as a permission error with a plausible-looking exit status,
+    and the real cause has scrolled past.
+
+    Anything that is not a single program invocation belongs inside
+    `sh -c '...'`, which satisfies the prefix and keeps `$?`.
+    """
+    tokens = cmd.split()
+    if not tokens:
+        die("remote() was given an empty command")
+    first = tokens[0]
+    if first in _NOT_A_PROGRAM or "=" in first:
+        die(
+            f"remote() command does not start with a program: {first!r}",
+            "fablib prepends `sudo timeout --foreground -k 10 <n>` to it, so"
+            " the first\ntoken has to be exec-able. Wrap the script in"
+            " sh -c '...' instead.\n\n"
+            f"$ {cmd.splitlines()[0]}",
+        )
+
+
 def remote(node, cmd: str, label: str = "", check: bool = True,
            timeout: int = REMOTE_TIMEOUT, redact: str = "") -> str:
     """Run a command on a slice node over the bastion.
@@ -481,7 +739,11 @@ def remote(node, cmd: str, label: str = "", check: bool = True,
     With check=True a nonzero exit status is fatal and the message carries the
     command, the status and the *full* stderr -- not the last 160 characters of
     it, which is what the previous version could manage without a status code.
+
+    Every command also runs as root whether or not it says `sudo`: fablib's
+    prefix starts with one.
     """
+    check_executable_first(cmd)
     name = node.get_name()
     if label:
         info(f"[{name}] {label}")
@@ -528,9 +790,23 @@ def remote(node, cmd: str, label: str = "", check: bool = True,
 
 
 def connect(cfg: Config):
+    """Build a FablibManager from the settings load_fabric_rc resolved.
+
+    The four values are passed explicitly rather than left to fablib's own
+    discovery. fablib ranks its config *file* above the environment and
+    defaults that file to $HOME/work/fabric_config/fabric_rc -- creating an
+    empty one if the directory exists -- and it does no $HOME expansion on
+    what it reads. So a leftover file there would quietly win over the bundle
+    this script just loaded. Constructor arguments outrank both.
+    """
     FablibManager = import_fablib()
     try:
-        fablib = FablibManager()
+        fablib = FablibManager(
+            project_id=os.environ["FABRIC_PROJECT_ID"],
+            token_location=os.environ["FABRIC_TOKEN_LOCATION"],
+            bastion_username=os.environ["FABRIC_BASTION_USERNAME"],
+            bastion_key_location=os.environ["FABRIC_BASTION_KEY_LOCATION"],
+        )
     except Exception as exc:  # noqa: BLE001 - fablib raises bare Exceptions
         die(
             f"could not initialise fablib: {exc}",
@@ -1258,6 +1534,50 @@ def rke2_install_command(cfg: Config, agent: bool = False) -> str:
     the run previously spent 600 seconds in wait_for_apiserver before dying
     about journalctl, with `curl: (6) Could not resolve host` on screen at
     second zero.
+
+    Retried, because the failure it catches is usually transient. The script
+    from get.rke2.io is a few KB; what it then pulls is a ~100MB tarball from
+    GitHub's release CDN, per node, egressing through the testbed. A reset
+    partway through that transfer
+
+        curl: (56) OpenSSL SSL_read: Connection reset by peer, errno 104
+
+    says nothing about the cluster and succeeds on a second attempt, but it
+    lands five VMs into a run and leaves the slice half-provisioned. The retry
+    is in the remote shell rather than around `remote()` because that keeps one
+    bastion round trip per node instead of three.
+
+    The loop ends with `(exit $status)` instead of `exit $status` on purpose:
+    `remote()` appends a printf that reports `$?`, and exiting the shell would
+    skip it -- `_split_rc` would then see no sentinel and report the command as
+    having died rather than as having failed, losing curl's status. A subshell
+    sets `$?` without ending the shell that has to run that printf.
+
+    The whole loop is handed to `sh -c` rather than written as bare lines,
+    because fablib rewrites what it is given (fablib/node.py):
+
+        command = f"sudo timeout --foreground -k 10 {timeout} {command}\\n"
+
+    That prefix is textual, so the first token has to be something `timeout`
+    can exec. A loop beginning with an assignment becomes
+
+        sudo timeout --foreground -k 10 3640 status=0
+        timeout: failed to run command 'status=0': No such file or directory
+
+    and -- worse than just failing -- the remaining lines then run as ordinary
+    commands with no `sudo` in front of them, which on a node where a previous
+    run already wrote /tmp/rke2-install.sh as root means `curl -o` cannot
+    truncate it and every attempt dies with 23 (CURLE_WRITE_ERROR) for a reason
+    that has nothing to do with the download. `sh -c` keeps the contract: one
+    executable first, everything else its argument. `rm -f` covers a leftover
+    file from before this was understood.
+
+    Nothing inside may use a single quote, since that is what closes the
+    `sh -c` argument; the assertion below enforces it rather than trusting a
+    later edit to remember.
+
+    INSTALL_RKE2_* are passed to `sudo` as env assignments, so re-running the
+    installer picks up the same version pin on every attempt.
     """
     env = ""
     if cfg.rke2_version:
@@ -1265,10 +1585,27 @@ def rke2_install_command(cfg: Config, agent: bool = False) -> str:
     if agent:
         env += "INSTALL_RKE2_TYPE=agent "
     script = "/tmp/rke2-install.sh"
-    return (
-        f"curl -sfL https://get.rke2.io -o {script} "
-        f"&& sudo {env}sh {script}"
+    fetch = (
+        "curl -sfL --retry 3 --retry-delay 5 --retry-connrefused"
+        f" https://get.rke2.io -o {script}"
     )
+    loop = textwrap.dedent(
+        f"""\
+        status=0
+        attempt=1
+        while [ "$attempt" -le {INSTALL_ATTEMPTS} ]; do
+          rm -f {script}
+          {fetch} && sudo {env}sh {script}
+          status=$?
+          [ "$status" -eq 0 ] && break
+          echo "rke2 installer attempt $attempt/{INSTALL_ATTEMPTS} failed (exit $status); the download is the usual cause" >&2
+          attempt=$((attempt+1))
+          [ "$attempt" -le {INSTALL_ATTEMPTS} ] && sleep {INSTALL_RETRY_DELAY}
+        done
+        (exit $status)"""
+    )
+    assert "'" not in loop, "the sh -c argument is single-quoted"
+    return f"sh -c '{loop}'"
 
 
 def install_server(node, cfg: Config, control_addr: str) -> str:
@@ -1286,6 +1623,24 @@ def install_server(node, cfg: Config, control_addr: str) -> str:
     # ingress-nginx keeps kind and FABRIC on the same manifests, which is the
     # property the overlay exists to preserve. The first value listed also
     # becomes the default IngressClass.
+    #
+    # INVARIANT, added after this broke in the field: the
+    # `ingress-controller: ["ingress-nginx"]` block below only works on RKE2
+    # v1.36.x and REQUIRES the version pin. The pin lives in exactly one place
+    # -- `Config.rke2_version` in this same file, deploy/fabric/fleetctl.py.
+    # v1.37 REMOVED standalone ingress-nginx; there the setting is not ignored
+    # but fatal. rke2-server exits 1 on every start logging
+    # `level=fatal msg="ingress-nginx is no longer supported as a standalone
+    # ingress controller..."`, systemd restart-loops it, and `up` dies at the
+    # `sudo systemctl enable --now rke2-server` call in this function. The full
+    # fatal text, the verified-slice detail and the rejected traefik migration
+    # are all on `Config.rke2_version`'s block comment.
+    #
+    # BLAST RADIUS: this block and that pin must move together. Changing either
+    # one alone is the failure -- raising the pin without re-expressing this
+    # block gives the fatal above; dropping this block without unpinning leaves
+    # the cluster on traefik with no `nginx` IngressClass, which is the silent
+    # failure `wait_for_ingressclass` in this file exists to catch.
     extra = textwrap.dedent(
         f"""\
         advertise-address: "{control_addr}"
@@ -1321,7 +1676,7 @@ def install_server(node, cfg: Config, control_addr: str) -> str:
     else:
         write_rke2_config(node, desired)
         remote(node, rke2_install_command(cfg), "running the installer",
-               timeout=INSTALL_TIMEOUT)
+               timeout=INSTALL_WALL_TIMEOUT)
         remote(node, "sudo systemctl enable --now rke2-server", "starting",
                timeout=INSTALL_TIMEOUT)
         wait_for_apiserver(node)
@@ -1364,7 +1719,7 @@ def install_agent(node, tier: str, cfg: Config, control_addr: str, token: str,
     write_rke2_config(node, rke2_config(tier, extra, node_ip=node_ip),
                       redact=token)
     remote(node, rke2_install_command(cfg, agent=True), "running the installer",
-           timeout=INSTALL_TIMEOUT)
+           timeout=INSTALL_WALL_TIMEOUT)
     # restart, not enable --now: a crash-looping unit from a previous run is
     # already enabled and "activating", so --now is a no-op and the new config
     # never gets picked up.
@@ -1653,41 +2008,147 @@ def install_deps() -> None:
     ok("cert-manager, csi-driver and KEDA installed")
 
 
+DB_SECRET_NAME = "fleet-db"
+
+# Fixed, non-secret entries. Every connection string in the base is composed
+# from these inside the pod spec.
+DB_SECRET_LITERALS = (("POSTGRES_USER", "fleet"), ("POSTGRES_DB", "fleet"))
+
+# Keys whose values are minted here. These are separate values on purpose:
+# reusing POSTGRES_PASSWORD would hand the least-privilege roles the superuser's
+# credential and defeat the point of migration 004.
+#
+# `fleet_exporter` is deliberately absent and that is not an oversight --
+# 004 documents it. The postgres_exporter sidecar connects over 127.0.0.1, which
+# the base image's pg_hba.conf serves with `trust`, so that role needs no
+# password and no Secret key.
+#
+# The names must match deploy/k8s/overlays/kind/secret.env.example exactly:
+# db/migrate.sh issues `ALTER ROLE <role> PASSWORD :'pw'` from these variable
+# names, so a divergence here makes FABRIC and kind behave differently.
+#
+# That divergence is not hypothetical -- it happened, twice, and the second
+# time is why FLEET_API_PASSWORD is in the tuple below. The key was missing
+# here while deploy/k8s/overlays/kind/secret.env.example carried it, so kind
+# was fine and FABRIC was not.
+#
+# No preflight could have caught it. On FABRIC this Secret is MINTED by this
+# script rather than read from a file, so `assert_env_keys` in fc.sh never
+# sees this path at all -- fc.sh's own comment above `assert_env_keys` already
+# records that the fabric path keeps the silent skip.
+#
+# What it actually looked like: `up --only app` printed
+#   generated the fleet-db secret with 3 password(s)
+# which was the ONLY visible hint and reads like success. Downstream,
+# deploy/k8s/base/fleet-api.yaml references FLEET_API_PASSWORD as a REQUIRED
+# secretKeyRef, so fleet-api pods land in CreateContainerConfigError; and
+# because migration 004 DOES create the `fleet_api` role, db/migrate.sh takes
+# its failure branch and the migrate Job exits 1.
+#
+# GUARD: tests/unit/test_fleetctl.py now derives both sides -- this tuple and
+# secret.env.example -- by parsing them, and fails if they ever diverge again.
+# Do not satisfy that test by editing only one side.
+DB_SECRET_GENERATED = (
+    ("POSTGRES_PASSWORD", "the fleet superuser / table owner"),
+    ("FLEET_WRITER_PASSWORD", "fleet_writer -- the stream-processor"),
+    # Ordered to match deploy/k8s/overlays/kind/secret.env.example, which
+    # lists FLEET_WRITER, then FLEET_API, then GRAFANA_RO.
+    ("FLEET_API_PASSWORD", "fleet_api -- the read API"),
+    ("GRAFANA_RO_PASSWORD", "grafana_ro -- the Grafana datasource"),
+)
+
+
+def _existing_secret_keys() -> tuple[bool, set[str]]:
+    """(secret exists, keys it carries). Never raises on absence."""
+    result = kubectl(
+        ["-n", "fleet", "get", "secret", DB_SECRET_NAME, "-o", "json"],
+        check=False, quiet=True,
+    )
+    if result.returncode != 0:
+        return False, set()
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except ValueError:
+        # It exists but we cannot read its shape. Treat it as present and
+        # complete rather than patching blind.
+        return True, {name for name, _ in DB_SECRET_GENERATED}
+    keys = set(payload.get("data") or {}) | set(payload.get("stringData") or {})
+    return True, keys
+
+
 def ensure_db_secret() -> None:
-    """Create the fleet-db Secret with a generated password, once.
+    """Create or complete the fleet-db Secret. Generated values, never on disk.
 
     Created imperatively rather than sealed, because this script already holds
     cluster access and a generated password never has to touch disk. If you
     want the manifests reproducible from the repository alone, seal it instead
     and uncomment the entry in the overlay -- see the overlay's README.
+
+    Four generated passwords, not one. Migration 004 added the least-privilege
+    roles: the processor connects as `fleet_writer`, fleet-api as `fleet_api`,
+    and the Grafana datasource as `grafana_ro`. A Secret carrying only
+    POSTGRES_* leaves those unable to start -- on FABRIC specifically, because
+    kind composes this Secret from secret.env while FABRIC mints it here.
+
+    An *existing* Secret is completed rather than replaced. Adding a missing
+    role password is safe: 004 creates those roles with a NULL password, so
+    there is nothing to contradict. Regenerating POSTGRES_PASSWORD would not be
+    safe, and that is the whole of C-007 -- the timescale entrypoint honours it
+    only at initdb, so a fresh value against surviving PGDATA authenticates
+    against nothing. So this never touches a key that is already there.
     """
-    existing = kubectl(
-        ["-n", "fleet", "get", "secret", "fleet-db", "-o", "name"],
-        check=False, quiet=True,
-    )
-    if existing.returncode == 0:
-        ok("fleet-db secret already present, leaving it alone")
+    exists, present = _existing_secret_keys()
+
+    needed = [(key, who) for key, who in DB_SECRET_GENERATED
+              if key not in present]
+
+    if exists and not needed:
+        ok(f"{DB_SECRET_NAME} secret already present with every key, "
+           "leaving it alone")
         return
 
-    kubectl(["create", "namespace", "fleet"], check=False, quiet=True)
-    password = secrets.token_urlsafe(24)
-    # Registered before it reaches an argv. The password is passed on the
-    # kubectl command line below, so if that call ever exits nonzero the
-    # CalledProcessError's text carries the whole argv -- and that text is
-    # printed by the generic handler, not by a site that knew to redact it.
-    # The argv exposure itself is C-028 and is not fixed here; this is the
-    # one-line defence that stops it reaching an error message.
-    register_secret(password)
+    minted = {}
+    for key, _who in (needed if exists else list(DB_SECRET_GENERATED)):
+        value = secrets.token_urlsafe(24)
+        # Registered before it reaches an argv. Each value is passed on the
+        # kubectl command line below, so if that call ever exits nonzero the
+        # CalledProcessError's text carries the whole argv -- and that text is
+        # printed by the generic handler, not by a site that knew to redact it.
+        # The argv exposure itself is C-028 and is not fixed here; this is the
+        # one-line defence that stops any of them reaching an error message.
+        register_secret(value)
+        minted[key] = value
+
+    if not exists:
+        kubectl(["create", "namespace", "fleet"], check=False, quiet=True)
+        literals = [f"--from-literal={k}={v}" for k, v in DB_SECRET_LITERALS]
+        literals += [f"--from-literal={k}={v}" for k, v in minted.items()]
+        kubectl(
+            ["-n", "fleet", "create", "secret", "generic", DB_SECRET_NAME,
+             *literals],
+            quiet=True,
+        )
+        ok(f"generated the {DB_SECRET_NAME} secret with "
+           f"{len(minted)} password(s) (none written to disk)")
+        for key, who in DB_SECRET_GENERATED:
+            info(f"  {key:24s} {who}")
+        return
+
+    # Exists but incomplete -- a cluster created before migration 004.
+    warn(f"{DB_SECRET_NAME} exists but is missing "
+         f"{len(needed)} key(s): {', '.join(k for k, _ in needed)}")
     kubectl(
-        [
-            "-n", "fleet", "create", "secret", "generic", "fleet-db",
-            "--from-literal=POSTGRES_USER=fleet",
-            f"--from-literal=POSTGRES_PASSWORD={password}",
-            "--from-literal=POSTGRES_DB=fleet",
-        ],
+        ["-n", "fleet", "patch", "secret", DB_SECRET_NAME, "--type=merge",
+         "-p", json.dumps({"stringData": minted})],
         quiet=True,
     )
-    ok("generated the fleet-db secret (password not written to disk)")
+    ok(f"added {len(needed)} missing password(s); the keys already present "
+       "were left untouched")
+    info("The migrate Job is re-created by this apply, and db/migrate.sh runs")
+    info("ALTER ROLE from these values -- so the roles pick them up without")
+    info("anything else to do. POSTGRES_PASSWORD was deliberately not touched:")
+    info("Postgres only reads it at initdb, so replacing it would lock out the")
+    info("existing database.")
 
 
 def resolve_image_tag(cfg: Config) -> str:
@@ -1827,7 +2288,14 @@ def wait_for_ingressclass(attempts: int = 12) -> None:
         " rke2-ingress-nginx.yaml as a\ndisabled stub, so this usually means"
         " the server's `ingress-controller:`\nsetting did not take. Check"
         " /etc/rancher/rke2/config.yaml on cp-1, then\n`kubectl -n kube-system"
-        " get helmchart,helmchartconfig`.",
+        " get helmchart,helmchartconfig`.\n\n"
+        "The other cause is the RKE2 version. The"
+        " `ingress-controller:` setting\nrequires v1.36.x. If --rke2-version"
+        " raised it above that, v1.37+ treats\nthe setting as FATAL rather"
+        " than ignoring it, so rke2-server will not be\nrunning at all. To"
+        " tell the two apart, on cp-1 run `rke2 --version`, or\n`journalctl -u"
+        " rke2-server` and look for `ingress-nginx is no longer\nsupported as"
+        " a standalone ingress controller`.",
     )
 
 
@@ -1843,7 +2311,11 @@ ROLLOUT_TARGETS = (
     "deployment/processor",
     "deployment/fleet-api",
     "deployment/web-ui",
+    # Observability last of the Deployments: neither blocks the pipeline, but a
+    # failure here should still name itself rather than turning up anonymously
+    # in the field-selector sweep below.
     "deployment/grafana",
+    "deployment/prometheus",
     # A StatefulSet, not a Deployment -- the sims hold per-vehicle identity, so
     # the ordinal is what picks the client certificate.
     "statefulset/sim-car",
@@ -2125,6 +2597,12 @@ def cmd_check(cfg: Config, _args) -> None:
     stage("local prerequisites")
     check_local()
 
+    # Not fatal here. `check` exists to report everything that is wrong in one
+    # pass, and the rest of it is useful even with a broken key -- but a key
+    # that does not parse is the single most common reason `up` fails, and it
+    # is reported as something else entirely, so it is checked up front.
+    verify_ssh_keys(fatal=False)
+
     stage("talking to FABRIC (read-only)")
     fablib = connect(cfg)
     fablib.show_config()
@@ -2383,6 +2861,11 @@ def _provision(cfg: Config, args, slice_, should) -> None:
 
     by_name = {n.get_name(): n for n in slice_.get_nodes()}
 
+    # Before the stages that need the tunnel, and best-effort: the entries are
+    # keyed by management address, and those are reassigned on every rebuild, so
+    # this is the point at which they are known to be current.
+    ensure_ssh_config(cfg, management_addresses(by_name, cfg))
+
     if should("rke2"):
         # Before RKE2, not after: the service-CIDR route is what lets canal
         # bootstrap at all, and a node without it joins and then sits NotReady.
@@ -2470,6 +2953,74 @@ def _provision(cfg: Config, args, slice_, should) -> None:
         info(f"stages run: {', '.join(n for n in STAGE_NAMES if should(n))}")
 
 
+def _printable_key_path(env: str, which: str) -> str:
+    """A key path for a command line a human will paste, on either OS.
+
+    Two normalisations, both for portability of the *printed* text:
+
+    `expanduser`, because a `~/...` path from the rc file is not expanded by any
+    shell once it sits inside quotes, and the quotes are not optional (below).
+    check_local() already expanduser()s these for its existence check, so this
+    only prints what it validated.
+
+    `as_posix`, because a Windows path reaches this function backslashed and the
+    same line may be pasted into PowerShell, cmd, Git Bash or WSL. Win32 OpenSSH
+    accepts forward slashes, while a backslashed path pasted into a POSIX shell
+    has its separators eaten as escapes. On Linux this is a no-op.
+    """
+    raw = os.environ.get(env)
+    if not raw:
+        return f"<{which}-key>"
+    return Path(raw).expanduser().as_posix()
+
+
+def _shell_arg(value: str) -> str:
+    """Quote one argument of the outer ssh, for every shell we might be in.
+
+    Double quotes, not single: cmd.exe does not treat `'` as a quote character
+    at all, so a single-quoted path arrives there with the quotes still in it.
+    Double quotes are understood by sh, bash, zsh, PowerShell and cmd alike.
+
+    Unconditional, because the two cases that need it are easy to miss: a space
+    in the path (`C:/Users/First Last/...`, and Windows home directories do
+    contain spaces), and the `<sliver-key>` placeholder, whose angle brackets
+    are redirection operators in every POSIX shell.
+    """
+    return f'"{value}"'
+
+
+def _nested_arg(value: str) -> str:
+    """Quote one argument *inside* the ProxyCommand string.
+
+    On POSIX: single quotes. The enclosing ProxyCommand value is already
+    double-quoted, nesting the same character would end it early, and the hop
+    runs through `/bin/sh -c`, which strips them.
+
+    On Windows: nothing. Win32 OpenSSH runs the ProxyCommand through cmd.exe,
+    and **cmd.exe does not treat `'` as a quote character at all** -- so the
+    quotes reach the inner ssh as part of the values and the hop fails twice
+    over, in two messages that name neither quoting nor the ProxyCommand:
+
+        Warning: Identity file 'C:/.../fabric-bastion-key' not accessible:
+                 No such file or directory.
+        remote username contains invalid characters
+
+    Both are literally true: there is no file whose name begins with an
+    apostrophe, and `'user` is not a valid username. The earlier claim that
+    "both OpenSSH builds strip these" held only for the POSIX build.
+
+    Nothing is substituted in its place because there is no spelling of a
+    nested quote that survives cmd.exe *and* the outer shell (PowerShell and
+    cmd disagree about `\\"`). A path with a space in it therefore cannot be
+    expressed inline on Windows -- `tunnel_command` says so, and `ssh-config`
+    writes an ~/.ssh/config entry instead, where quoting is OpenSSH's own job
+    and no shell is involved.
+    """
+    if sys.platform == "win32":
+        return value
+    return f"'{value}'"
+
+
 def tunnel_command(cfg: Config, control_mgmt: str, edge_mgmt: str) -> str:
     """The SSH forwards, addressed by *management* IP.
 
@@ -2484,22 +3035,60 @@ def tunnel_command(cfg: Config, control_mgmt: str, edge_mgmt: str) -> str:
     of the hop: 127.0.0.1:6443 is the RKE2 API server and 127.0.0.1:30080 is
     the ingress-nginx NodePort, both bound on every node's loopback.
 
+    The two hops take *different* keys, which is why this builds a ProxyCommand
+    rather than the shorter `-J user@bastion`. FABRIC issues a bastion key and a
+    sliver key separately, and `-i` sets one identity for the whole invocation,
+    so `ssh -i sliver_key -J user@bastion ubuntu@node` offers the sliver key to
+    the bastion and fails with
+
+        Permission denied (publickey,gssapi-keyex,gssapi-with-mic).
+
+    before the second hop is ever attempted -- reading like an unregistered or
+    expired key rather than the wrong one of two. `-W` nests a full ssh command
+    for the hop, so each gets its own `-i`.
+
     Written on one line each: the printed command gets pasted into whatever
     shell the operator has, and a trailing backslash is a line continuation in
     bash but not in PowerShell, where it silently truncates the command.
+
+    One command has to paste cleanly into sh/bash/zsh, PowerShell and cmd, on
+    Linux and on Windows, hence the two quoting levels -- see `ssh_quoting` in
+    deploy/fabric/README.md for why each is the style it is.
     """
     user = os.environ.get("FABRIC_BASTION_USERNAME", "<bastion-user>")
-    key = os.environ.get("FABRIC_SLICE_PRIVATE_KEY_FILE", "<sliver-key>")
     bastion = os.environ.get("FABRIC_BASTION_HOST", "bastion.fabric-testbed.net")
+    key = _printable_key_path("FABRIC_SLICE_PRIVATE_KEY_FILE", "sliver")
+    bastion_key = _printable_key_path("FABRIC_BASTION_KEY_LOCATION", "bastion")
+    # %h is bracketed because management addresses are IPv6: the inner ssh is
+    # given a host:port pair, and 2610:...:4136:22 would otherwise parse as a
+    # host with a port of 4136. The whole ProxyCommand is one argv entry for the
+    # outer ssh, so it is double-quoted; anything inside it is single-quoted.
+    hop = (
+        f'-o "ProxyCommand=ssh -i {_nested_arg(bastion_key)} -W [%h]:%p'
+        f' {_nested_arg(f"{user}@{bastion}")}"'
+    )
+    # On Windows the nested arguments cannot be quoted at all (see _nested_arg),
+    # so a space in the bastion key's path makes the inline form unusable. Said
+    # here rather than discovered: the failure is "Identity file ... not
+    # accessible", which reads as a missing file.
+    caveat = ""
+    if sys.platform == "win32" and any(c.isspace() for c in bastion_key):
+        caveat = (
+            f"# NOTE: {bastion_key} contains a space, which cannot be quoted\n"
+            "# inside a ProxyCommand on Windows. Use the ~/.ssh/config entries\n"
+            "# instead:  python deploy/fabric/fleetctl.py ssh-config\n\n"
+        )
+    key = _shell_arg(key)
     return textwrap.indent(
-        textwrap.dedent(
+        caveat
+        + textwrap.dedent(
             f"""\
             # kubectl (6443) and Grafana/ingress (30080), via cp-1:
-            ssh -i {key} -J {user}@{bastion} -L 6443:localhost:6443 -L 30080:localhost:30080 ubuntu@{control_mgmt}
+            ssh -i {key} {hop} -L 6443:localhost:6443 -L 30080:localhost:30080 ubuntu@{control_mgmt}
 
             # 30443 (ingest) lives on edge-1, so for device traffic from your
             # laptop use a second session:
-            ssh -i {key} -J {user}@{bastion} -L 30443:localhost:30443 ubuntu@{edge_mgmt}"""
+            ssh -i {key} {hop} -L 30443:localhost:30443 ubuntu@{edge_mgmt}"""
         ),
         "      ",
     )
@@ -2507,18 +3096,876 @@ def tunnel_command(cfg: Config, control_mgmt: str, edge_mgmt: str) -> str:
 
 def cmd_tunnel(cfg: Config, _args) -> None:
     check_local(require_kubectl=False)
+    verify_ssh_keys(fatal=False)
     fablib = connect(cfg)
     slice_ = find_slice(fablib, cfg.slice_name)
     if slice_ is None:
         die(f"no slice named '{cfg.slice_name}'")
     addresses, _ = configure_network(slice_, cfg)
-    stage("tunnels")
     by_name = {n.get_name(): n for n in slice_.get_nodes()}
+
+    ensure_ssh_config(cfg, management_addresses(by_name, cfg))
+
+    stage("tunnels")
+    info("or, with the entries just written to the SSH config:")
+    info("")
+    for line in ssh_alias_usage(cfg):
+        info(line)
+    info("")
     print(tunnel_command(
         cfg,
         by_name[cfg.control.name].get_management_ip(),
         by_name["edge-1"].get_management_ip(),
     ))
+
+
+# --------------------------------------------------------------------------- #
+# The two SSH keys
+#
+# FABRIC issues two, for two different hops, and they are not interchangeable:
+# the bastion key authenticates to bastion.fabric-testbed.net and the sliver key
+# to ubuntu@<node> behind it. Both are referenced by *path* from the rc file, and
+# every way that path can be wrong produces a message about something else --
+# "Permission denied (publickey)" for the wrong one of the two, "not accessible:
+# No such file or directory" for a quoting accident, "error in libcrypto" for a
+# key fablib wrote in text mode on Windows. So the paths are checked, and the
+# files behind them actually parsed, before anything is written that depends on
+# them.
+# --------------------------------------------------------------------------- #
+
+# (label, env var). Order is the order of the two hops.
+SSH_KEY_VARS = (
+    ("bastion", "FABRIC_BASTION_KEY_LOCATION"),
+    ("sliver", "FABRIC_SLICE_PRIVATE_KEY_FILE"),
+)
+
+SSH_KEYGEN_TIMEOUT = 30
+
+# What to do about each key when it does not check out. Keyed by label, because
+# the two are obtained in completely different ways: a bastion key can only be
+# minted by FABRIC (see cmd_keys), while a sliver key is any keypair at all.
+KEY_REMEDY = {
+    "bastion": "A bastion key can only be minted by FABRIC, not generated\n"
+               "locally (the Core API takes a key type, not a public key):\n\n"
+               "    python deploy/fabric/fleetctl.py keys",
+    "sliver": "A sliver key is an ordinary keypair -- fablib injects the public\n"
+              "half into each VM at slice creation, so you can make your own:\n\n"
+              "    ssh-keygen -t ed25519 -N \"\" -f <FABRIC_SLICE_PRIVATE_KEY_FILE>\n\n"
+              "A slice that already exists carries the *old* public key, so a new\n"
+              "pair means re-creating the slice or adding the key by hand.",
+}
+
+
+@dataclass
+class KeyCheck:
+    """What one private key turned out to be. `problems` empty == usable."""
+
+    which: str
+    env: str
+    path: Path | None = None
+    found: bool = False
+    verified: bool = False  # parsed as a private key by ssh-keygen
+    encrypted: bool = False  # valid, but needs a passphrase to use
+    fingerprint: str = ""
+    problems: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def usable(self) -> bool:
+        return not self.problems
+
+
+def openssh_fingerprint(public_line: str) -> str:
+    """`SHA256:...` for an `ssh-ed25519 AAAA... comment` line, or "".
+
+    Computed here rather than by a second ssh-keygen call, because the one
+    subprocess that has to happen anyway (`ssh-keygen -y`) already returns the
+    public half, and `ssh-keygen -l -f <private key>` prompts for a passphrase
+    on an encrypted key -- a prompt is the one thing a provisioning script must
+    never do. This is the same digest OpenSSH prints: base64 of the SHA-256 of
+    the raw key blob, with the padding stripped.
+    """
+    parts = public_line.split()
+    if len(parts) < 2:
+        return ""
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError:  # binascii.Error is a subclass
+        return ""
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode()
+    return f"SHA256:{digest.rstrip('=')}"
+
+
+def verify_private_key(which: str, env: str) -> KeyCheck:
+    """Check that one key is where it is claimed to be, and is really a key.
+
+    Existence is the first half and the cheaper one. The second half is that
+    the file parses: `ssh-keygen -y` derives the public half from the private
+    one, which is exactly the operation ssh itself performs when it signs, so a
+    file that survives this is a key OpenSSH can use -- not merely a file.
+
+    `-P ""` is what keeps this non-interactive. Without it, an encrypted key
+    makes ssh-keygen prompt on the terminal and the script hangs; with it, the
+    attempt fails with "incorrect passphrase supplied", which is itself the
+    answer (the key is fine, it is just locked), and is reported rather than
+    treated as corruption.
+    """
+    check = KeyCheck(which=which, env=env)
+
+    raw = os.environ.get(env)
+    if not raw:
+        check.problems.append(f"{env} is not set")
+        return check
+
+    path = Path(raw).expanduser()
+    check.path = path
+
+    if path.is_dir():
+        check.problems.append(f"{path} is a directory, not a key file")
+        return check
+    if not path.is_file():
+        check.problems.append(f"no file at {path}")
+        return check
+    check.found = True
+
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        check.problems.append(f"{path} cannot be read: {exc}")
+        return check
+
+    if not data.strip():
+        check.problems.append(f"{path} is empty")
+        return check
+
+    crlf = b"\r\n" in data
+    if crlf:
+        # fablib writes keys in Python text mode, so on Windows every "\n"
+        # became "\r\n" and OpenSSH cannot parse the base64 -- but only at the
+        # moment it signs, which reads as an unregistered key. harden_key_file
+        # fixes it; this only has to name it.
+        check.notes.append(
+            "CRLF line endings -- OpenSSH will fail to load this ('error in"
+            " libcrypto'); `keys` converts it"
+        )
+
+    head = data.lstrip()[:200]
+    if path.suffix == ".pub" or head.split(b" ")[0] in (
+        b"ssh-rsa", b"ssh-ed25519", b"ecdsa-sha2-nistp256",
+    ):
+        check.problems.append(
+            f"{path} is a *public* key; {env} has to point at the private half"
+        )
+        return check
+
+    if sys.platform != "win32":
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o077:
+            # Not a note: ssh refuses outright with "UNPROTECTED PRIVATE KEY
+            # FILE" and never offers it.
+            check.problems.append(
+                f"{path} is mode 0{mode:o}; OpenSSH refuses a private key other"
+                f" accounts can read (chmod 600)"
+            )
+
+    keygen = shutil.which("ssh-keygen")
+    if not keygen:
+        check.notes.append(
+            "ssh-keygen is not on PATH, so this was checked for existence only"
+        )
+        return check
+
+    result = local(
+        [keygen, "-y", "-P", "", "-f", str(path)],
+        timeout=SSH_KEYGEN_TIMEOUT,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,  # belt and braces: never prompt
+    )
+    stderr = (result.stderr or "").strip()
+
+    if result.returncode == 0:
+        check.verified = True
+        public = (result.stdout or "").strip().splitlines()
+        derived = public[0] if public else ""
+        check.fingerprint = openssh_fingerprint(derived)
+        _compare_public_half(check, derived)
+        return check
+
+    if "incorrect passphrase" in stderr.lower():
+        # The file is a valid private key; it is encrypted. Usable, but every
+        # hop will prompt unless it is loaded into an agent.
+        check.verified = True
+        check.encrypted = True
+        check.notes.append(
+            "passphrase-protected: load it into an agent (`ssh-add"
+            f" {path.as_posix()}`) or each hop will prompt"
+        )
+        return check
+
+    detail = stderr.splitlines()[-1][:160] if stderr else f"exit {result.returncode}"
+    check.problems.append(
+        f"{path} exists but OpenSSH cannot parse it as a private key: {detail}"
+        + (" (the CRLF line endings above are the likely cause)" if crlf else "")
+    )
+    return check
+
+
+def _compare_public_half(check: KeyCheck, derived: str) -> None:
+    """Note a `.pub` sibling that does not match the private key.
+
+    Worth saying because of what the mismatched halves are each used for: the
+    public half of the sliver key is what fablib injects into every VM at slice
+    creation, and the private half is what ssh offers. If they are from
+    different pairs -- easily done by regenerating one of two files, or by
+    editing the rc file -- the slice is built around a key nothing holds, and
+    the only symptom is "Permission denied (publickey)" from every node.
+    """
+    if not derived or check.path is None:
+        return
+    pub = check.path.with_name(check.path.name + ".pub")
+    if not pub.is_file():
+        return
+    try:
+        stated = pub.read_text(encoding="utf-8", errors="replace").split()
+    except OSError:
+        return
+    if len(stated) < 2 or stated[:2] == derived.split()[:2]:
+        return
+    check.notes.append(
+        f"{pub.name} does not match this private key -- if that public half is"
+        " the one registered with FABRIC, authentication will fail"
+    )
+
+
+def verify_ssh_keys(fatal: bool = True) -> list[KeyCheck]:
+    """Check both keys, print a line each, and stop if either is unusable.
+
+    `fatal=False` is for the callers whose work is still worth doing with a
+    broken key (printing a tunnel command, say) -- they get the same report
+    without the exit.
+    """
+    stage("verifying the two SSH keys")
+    checks = [verify_private_key(which, env) for which, env in SSH_KEY_VARS]
+
+    for check in checks:
+        where = check.path.as_posix() if check.path else f"${check.env}"
+        if check.usable:
+            detail = check.fingerprint or "found"
+            if check.encrypted:
+                detail += ", encrypted"
+            elif not check.verified:
+                detail += ", unverified"
+            ok(f"{check.which:8s} {where}  ({detail})")
+        else:
+            warn(f"{check.which:8s} {where}")
+        for problem in check.problems:
+            warn(f"         {problem}")
+        for note in check.notes:
+            info(f"         note: {note}")
+
+    broken = [c for c in checks if not c.usable]
+    if broken and fatal:
+        die(
+            f"{len(broken)} of {len(checks)} SSH keys did not check out: "
+            + ", ".join(c.which for c in broken),
+            "\n\n".join(
+                "\n".join(c.problems) + "\n\n" + KEY_REMEDY.get(c.which, "")
+                for c in broken
+            )
+            + "\n\nBoth hops need their own key, so nothing that goes through"
+            "\nthe bastion can work until both of these are right.",
+        )
+    return checks
+
+
+# --------------------------------------------------------------------------- #
+# Stage: the SSH config
+#
+# Everything above prints a command to paste. This writes it down instead, as
+# ~/.ssh/config entries, for three reasons:
+#
+#   1. Quoting. The inline form has to survive two levels of shell quoting in
+#      whichever shell the operator happens to be in, and on Windows the nested
+#      level cannot be quoted at all (see _nested_arg). An ssh_config file is
+#      parsed by OpenSSH itself: no shell, one quoting rule, spaces in paths
+#      included.
+#   2. The two keys. `ssh -i X -J user@bastion` offers X to *both* hops; an
+#      IdentityFile per Host block is the natural way to say one key per hop.
+#   3. The addresses change. Management addresses are reassigned every time the
+#      slice is rebuilt, so the one part of the command nobody can memorise is
+#      exactly the part this discovers -- and after a rebuild the host keys
+#      change too, which is why these entries get their own known_hosts file.
+# --------------------------------------------------------------------------- #
+
+# The managed region. Everything between the markers is this script's to
+# rewrite; everything outside them is left exactly as it was found.
+SSH_CONFIG_BEGIN = "# >>> fleetctl (FleetController on FABRIC) >>>"
+SSH_CONFIG_END = "# <<< fleetctl (FleetController on FABRIC) <<<"
+
+# Host aliases are prefixed so they cannot collide with anything already in the
+# operator's config, and so `ssh fleet-<tab>` lists the slice.
+SSH_ALIAS_PREFIX = "fleet"
+SSH_BASTION_ALIAS = f"{SSH_ALIAS_PREFIX}-bastion"
+
+# Which node carries which forward. Same split as tunnel_command: 6443 is the
+# API server and 30080 the ingress NodePort, both reachable via cp-1's
+# loopback, while 30443 (ingest, device traffic) is edge-1's.
+SSH_LOCAL_FORWARDS: dict[str, tuple[tuple[int, int], ...]] = {
+    "cp-1": ((6443, 6443), (30080, 30080)),
+    "edge-1": ((30443, 30443),),
+}
+
+DEFAULT_BASTION_HOST = "bastion.fabric-testbed.net"
+
+
+def ssh_user_home() -> Path:
+    """The directory OpenSSH itself resolves `~` to.
+
+    Not Path.home() and not $HOME. ensure_home_env() sets HOME to USERPROFILE
+    for fablib's benefit, and Git Bash sets its own HOME -- which can be
+    /c/Users/<you> or even a mounted drive -- but the ssh.exe the operator runs
+    from PowerShell reads the user profile. Only `--include` writes here; the
+    entries themselves live in the bundle (see ssh_config_path).
+    """
+    if sys.platform == "win32":
+        return Path(os.environ.get("USERPROFILE") or Path.home())
+    return Path.home()
+
+
+def ssh_config_path() -> Path:
+    """Where the entries go: the credential bundle's own .ssh directory.
+
+    `<FABRIC_HOME>/.ssh/config`, beside the two keys it names -- not
+    `~/.ssh/config`. The bundle is already the one tree that holds everything
+    FABRIC-specific and is kept out of the repository, so the config that
+    points into it belongs there too: the whole set moves, gets backed up, or
+    gets deleted together, and nothing this script writes lands in a file the
+    operator keeps by hand for every other host they reach.
+
+    The cost is that `ssh` does not read it on its own, so the printed usage is
+    `ssh -F <path> fleet-cp-1`. That carries across the jump: OpenSSH builds
+    the ProxyJump hop as `ssh -F <path> ... -W '[%h]:%p' fleet-bastion`,
+    propagating the flag, so one `-F` finds both Host blocks. `--include` adds
+    the one-line `Include` to `~/.ssh/config` for anyone who would rather type
+    `ssh fleet-cp-1`.
+
+    FLEETCTL_SSH_CONFIG overrides the location outright (and is what the tests
+    use).
+    """
+    override = os.environ.get("FLEETCTL_SSH_CONFIG")
+    if override:
+        return Path(override).expanduser()
+
+    # load_fabric_rc() exports this when it finds the bundle; find_fabric_rc()
+    # is the same discovery, for the callers that have not loaded the rc file.
+    home = os.environ.get("FABRIC_HOME")
+    if not home:
+        _, found = find_fabric_rc()
+        home = str(found) if found else ""
+    if not home:
+        die(
+            "cannot place the SSH config: no FABRIC credential bundle found",
+            "The entries live beside the keys they name, in"
+            " <bundle>/.ssh/config.\nSet FABRIC_HOME to the bundle directory"
+            " (or FLEETCTL_SSH_CONFIG to the\nconfig file itself). See"
+            " deploy/fabric/README.md.",
+        )
+    return Path(home).expanduser() / ".ssh" / "config"
+
+
+def ssh_known_hosts_path() -> Path:
+    """A known_hosts file for the slice only, beside the config.
+
+    Separate from the operator's own. A FABRIC VM gets a fresh host key every
+    time the slice is rebuilt, at a management address drawn from the same small
+    pool, so the default file accumulates entries that will later mismatch and
+    OpenSSH refuses the connection with REMOTE HOST IDENTIFICATION HAS CHANGED
+    -- a message about an attack, for an event that happens on every `up`.
+    Keeping these keys in their own file means `rm` on one file resolves it, and
+    it cannot poison host keys that matter.
+    """
+    return ssh_config_path().parent / "known_hosts.fleetctl"
+
+
+def ssh_alias(node_name: str) -> str:
+    return f"{SSH_ALIAS_PREFIX}-{node_name}"
+
+
+def _ssh_config_value(value: str) -> str:
+    """One option's value, double-quoted only when it has to be.
+
+    OpenSSH splits an ssh_config line on whitespace and accepts double quotes
+    around a value that contains some -- the one quoting rule in this file that
+    is OpenSSH's own rather than a shell's, which is the whole reason this
+    command exists.
+    """
+    if any(c.isspace() for c in value):
+        return f'"{value}"'
+    return value
+
+
+def management_addresses(by_name: dict, cfg: Config) -> dict[str, str]:
+    """{node name: management address}, skipping any the slice cannot state.
+
+    A node with no management address yet is skipped rather than fatal: a
+    partially provisioned slice should still produce working entries for the
+    nodes that are up.
+    """
+    found: dict[str, str] = {}
+    for node_cfg in cfg.nodes:
+        node = by_name.get(node_cfg.name)
+        if node is None:
+            continue
+        try:
+            addr = node.get_management_ip()
+        except Exception as exc:  # noqa: BLE001 - fablib raises bare Exceptions
+            warn(f"[{node_cfg.name}] no management address: {exc}")
+            continue
+        if addr:
+            found[node_cfg.name] = str(addr)
+        else:
+            warn(f"[{node_cfg.name}] has no management address yet")
+    return found
+
+
+def render_ssh_config_block(cfg: Config, mgmt: dict[str, str]) -> str:
+    """The managed region's text: one Host block per hop, plus the bastion.
+
+    Both key paths are taken from the environment and written as POSIX paths.
+    Win32 OpenSSH accepts forward slashes, and a backslashed path in an
+    ssh_config file has its separators read as escapes.
+    """
+    user = os.environ.get("FABRIC_BASTION_USERNAME", "")
+    bastion = os.environ.get("FABRIC_BASTION_HOST", DEFAULT_BASTION_HOST)
+    bastion_key = os.environ.get("FABRIC_BASTION_KEY_LOCATION", "")
+    sliver_key = os.environ.get("FABRIC_SLICE_PRIVATE_KEY_FILE", "")
+    missing = [
+        name for name, value in (
+            ("FABRIC_BASTION_USERNAME", user),
+            ("FABRIC_BASTION_KEY_LOCATION", bastion_key),
+            ("FABRIC_SLICE_PRIVATE_KEY_FILE", sliver_key),
+        ) if not value
+    ]
+    if missing:
+        # A Host block with a blank IdentityFile is worse than no block: ssh
+        # reads it, fails on a line it cannot parse, and the error names the
+        # line number of a file the operator did not write.
+        die(
+            "cannot write SSH config entries: "
+            + ", ".join(missing)
+            + " not set",
+            "These come from the credential bundle's rc file. See"
+            " deploy/fabric/README.md.",
+        )
+    if not mgmt:
+        die(
+            "no node in the slice has a management address yet",
+            "The entries are keyed by management address, so there is nothing"
+            " to\nwrite. `status` shows where the slice stands; nodes get their"
+            "\naddresses once provisioning finishes.",
+        )
+
+    bastion_key = Path(bastion_key).expanduser().as_posix()
+    sliver_key = Path(sliver_key).expanduser().as_posix()
+    known_hosts = ssh_known_hosts_path().as_posix()
+
+    # Deliberately no timestamp. The block has to be a pure function of the
+    # slice and its addresses, or every run differs from the file on disk,
+    # rewrites it and takes another backup -- so "nothing changed" would never
+    # be something this could report.
+    lines = [
+        SSH_CONFIG_BEGIN,
+        "# Written by: python deploy/fabric/fleetctl.py ssh-config",
+        f"# for slice '{cfg.slice_name}'. Edits *inside* these markers are",
+        "# overwritten on the next run; anything outside them is preserved.",
+        "#",
+        "# Management addresses change every time the slice is rebuilt, so",
+        "# re-run `ssh-config` after `up` and these stay correct.",
+        "",
+        f"Host {SSH_BASTION_ALIAS}",
+        f"    HostName {_ssh_config_value(bastion)}",
+        f"    User {_ssh_config_value(user)}",
+        f"    IdentityFile {_ssh_config_value(bastion_key)}",
+        # The bastion offers no shell and holds a different key from the nodes.
+        # IdentitiesOnly stops ssh walking the agent and every default key first,
+        # which on a FABRIC bastion can exhaust MaxAuthTries before the right
+        # key is ever offered -- "Too many authentication failures", for a key
+        # that is present and valid.
+        "    IdentitiesOnly yes",
+        "    ServerAliveInterval 30",
+        "    ServerAliveCountMax 3",
+        "",
+    ]
+
+    for node_cfg in cfg.nodes:
+        addr = mgmt.get(node_cfg.name)
+        if not addr:
+            continue
+        lines += [
+            f"Host {ssh_alias(node_cfg.name)}",
+            f"    # tier={node_cfg.tier}",
+            f"    HostName {_ssh_config_value(addr)}",
+            "    User ubuntu",
+            f"    IdentityFile {_ssh_config_value(sliver_key)}",
+            "    IdentitiesOnly yes",
+            # ProxyJump, not a ProxyCommand: the hop is itself a Host block
+            # here, so it brings its own key and username and no quoting of a
+            # nested command line is involved anywhere.
+            f"    ProxyJump {SSH_BASTION_ALIAS}",
+            f"    UserKnownHostsFile {_ssh_config_value(known_hosts)}",
+            "    StrictHostKeyChecking accept-new",
+            "    ServerAliveInterval 30",
+            "    ServerAliveCountMax 3",
+        ]
+        for local_port, remote_port in SSH_LOCAL_FORWARDS.get(node_cfg.name, ()):
+            # localhost is resolved on the far side: both ports are bound on the
+            # node's own loopback, not on its FABNetv4 address.
+            lines.append(f"    LocalForward {local_port} localhost:{remote_port}")
+        lines.append("")
+
+    lines.append(SSH_CONFIG_END)
+    return "\n".join(lines) + "\n"
+
+
+def splice_ssh_config(existing: str, block: str, where: Path | None = None) -> str:
+    """Put `block` into `existing`, replacing a previous one if there is one.
+
+    A new block goes at the **top**, which is not cosmetic: ssh_config is
+    first-value-wins, so a `Host *` section earlier in the file -- a common way
+    to set IdentityFile or User globally -- would otherwise override the
+    IdentityFile and User in these entries, and the symptom is "Permission
+    denied (publickey)" against a config that reads correctly. An existing
+    block keeps the position it already has, so a deliberate move survives.
+    """
+    begin = existing.find(SSH_CONFIG_BEGIN)
+    end = existing.find(SSH_CONFIG_END)
+
+    if begin == -1 and end == -1:
+        if not existing.strip():
+            return block
+        return block + "\n" + existing
+
+    if begin == -1 or end < begin:
+        die(
+            f"the fleetctl markers in {where or ssh_config_path()} are damaged",
+            f"Expected\n  {SSH_CONFIG_BEGIN}\n...then...\n  {SSH_CONFIG_END}\n\n"
+            "Rather than guess which part of the file is managed, this stops."
+            " Delete\nthe markers and whatever lies between them, then re-run.",
+        )
+
+    tail_start = end + len(SSH_CONFIG_END)
+    # Swallow the newline the old end marker sat on, so repeated runs do not
+    # accumulate blank lines.
+    if existing[tail_start:tail_start + 1] == "\n":
+        tail_start += 1
+    return existing[:begin] + block + existing[tail_start:]
+
+
+def update_ssh_config(block: str, path: Path | None = None) -> tuple[Path, bool]:
+    """Write the managed block into the SSH config. Returns (path, changed).
+
+    The file is created 0600 and, on Windows, ACL-restricted: OpenSSH refuses a
+    config file that other accounts can write (it can name an IdentityFile and
+    a ProxyCommand, so a writable config is a way to run commands as you) and
+    reports "Bad owner or permissions", which stops *every* ssh on the machine,
+    not just these entries.
+
+    An existing file is copied to `<name>.fleetctl.bak` before the first
+    modification, because this is a file people keep by hand.
+    """
+    path = path or ssh_config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        die(f"could not create {path.parent}: {exc}")
+
+    existing = ""
+    if path.is_file():
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            die(f"could not read {path}: {exc}")
+
+    updated = splice_ssh_config(existing, block, where=path)
+    if updated == existing:
+        return path, False
+
+    if existing:
+        backup = path.with_name(path.name + ".fleetctl.bak")
+        try:
+            write_private_file(backup, existing)
+            restrict_to_current_user(backup)
+            info(f"previous config saved as {backup.name}")
+        except OSError as exc:
+            warn(f"could not write {backup.name}: {exc}")
+
+    try:
+        write_private_file(path, updated)
+    except OSError as exc:
+        die(f"could not write {path}: {exc}")
+    restrict_to_current_user(path)
+    return path, True
+
+
+def ssh_alias_usage(cfg: Config, included: bool = False) -> list[str]:
+    """The lines that tell the operator what the entries are for.
+
+    `-F` is in them unless the config has been Included from ~/.ssh/config,
+    because the bundle's config is not a file ssh reads on its own. It is
+    propagated to the ProxyJump hop by ssh itself, so one flag covers both.
+    """
+    control = ssh_alias(cfg.control.name)
+    flag = "" if included else f" -F {_shell_arg(ssh_config_path().as_posix())}"
+    width = max(len(control), len(ssh_alias("edge-1"))) + 3
+    return [
+        f"ssh{flag} -N {control:<{width}}# kubectl (6443) + Grafana/ingress (30080)",
+        f"ssh{flag} -N {ssh_alias('edge-1'):<{width}}# 30443, device traffic to ingest",
+        f"ssh{flag}    {control:<{width}}# a shell on {cfg.control.name}",
+    ]
+
+
+def render_include_block() -> str:
+    """The `Include` line that makes the bundle's entries visible to a bare ssh.
+
+    Include is relative to ~/.ssh unless the path is absolute, which this one
+    always is. It sits at the top of ~/.ssh/config for the same reason the
+    entries themselves do: ssh_config is first-value-wins, so an earlier
+    `Host *` would override what the included file says.
+
+    Requires OpenSSH 7.3 (2016) or newer; an older ssh reports the line as a
+    bad configuration option rather than ignoring it.
+    """
+    config = ssh_config_path().as_posix()
+    return "\n".join([
+        SSH_CONFIG_BEGIN,
+        "# The FleetController slice's Host entries live in the FABRIC",
+        "# credential bundle, beside the keys they name. This makes them",
+        "# visible to a bare `ssh fleet-cp-1`; `ssh -F <that file>` works",
+        "# without it. Written by: fleetctl.py ssh-config --include",
+        f"Include {_ssh_config_value(config)}",
+        SSH_CONFIG_END,
+    ]) + "\n"
+
+
+def add_ssh_config_include() -> Path:
+    """Point the operator's own ~/.ssh/config at the bundle's. Opt-in."""
+    user_config = ssh_user_home() / ".ssh" / "config"
+    stage(f"adding an Include to {user_config}")
+    path, changed = update_ssh_config(render_include_block(), path=user_config)
+    ok(f"{path}: Include {'added' if changed else 'already present'}")
+    return path
+
+
+def write_ssh_config(cfg: Config, mgmt: dict[str, str],
+                     dry_run: bool = False) -> Path:
+    """Render the block and put it in the config file."""
+    block = render_ssh_config_block(cfg, mgmt)
+    path = ssh_config_path()
+
+    if dry_run:
+        stage(f"would write to {path}")
+        print(textwrap.indent(block, "      "))
+        return path
+
+    stage(f"updating {path}")
+    path, changed = update_ssh_config(block)
+    for name in mgmt:
+        ok(f"{ssh_alias(name):16s} -> {mgmt[name]}")
+    if changed:
+        ok(f"{len(mgmt) + 1} Host entries written to {path}")
+    else:
+        ok(f"{path} was already up to date")
+    return path
+
+
+def ensure_ssh_config(cfg: Config, mgmt: dict[str, str]) -> Path | None:
+    """write_ssh_config, but never fatal. For callers mid-provision.
+
+    A 30-minute `up` must not end at the last step because ~/.ssh is read-only
+    or the config has damaged markers. The failure is reported and the run
+    continues -- the inline tunnel command still works, which is what the
+    config entries are a convenience for.
+    """
+    if not mgmt:
+        return None
+    try:
+        return write_ssh_config(cfg, mgmt)
+    except SystemExit:
+        # die() has already printed the reason and the remedy.
+        warn("the SSH config was not updated; the command below still works")
+        return None
+    except OSError as exc:
+        warn(f"could not update {ssh_config_path()}: {exc}")
+        return None
+
+
+def cmd_ssh_config(cfg: Config, args) -> None:
+    """Verify both keys, then write the slice's entries into the bundle."""
+    check_local(require_kubectl=False)
+    verify_ssh_keys()
+
+    fablib = connect(cfg)
+    slice_ = find_slice(fablib, cfg.slice_name)
+    if slice_ is None:
+        die(
+            f"no slice named '{cfg.slice_name}'",
+            "The entries are keyed by each node's management address, which"
+            " only\nexists once the slice does:\n\n"
+            "    python deploy/fabric/fleetctl.py up",
+        )
+
+    by_name = {n.get_name(): n for n in slice_.get_nodes()}
+    mgmt = management_addresses(by_name, cfg)
+    write_ssh_config(cfg, mgmt, dry_run=getattr(args, "dry_run", False))
+
+    if getattr(args, "dry_run", False):
+        return
+
+    included = False
+    if getattr(args, "include", False):
+        add_ssh_config_include()
+        included = True
+
+    stage("use it")
+    for line in ssh_alias_usage(cfg, included=included):
+        info(f"    {line}")
+    info("")
+    info("`-N` opens the forwards without a shell. Leave it running; the")
+    info("kubeconfig and Grafana both talk to localhost through it:")
+    info("")
+    info(f"    KUBECONFIG={KUBECONFIG.relative_to(ROOT)} kubectl get nodes")
+    info("")
+    if not included:
+        # Said rather than done. ~/.ssh/config is the operator's own file and
+        # holds every other host they reach, so this script does not touch it
+        # unless asked.
+        info("`-F` is needed because this config lives in the credential")
+        info("bundle rather than ~/.ssh. To drop the flag and just say")
+        info(f"`ssh {ssh_alias(cfg.control.name)}`, add a one-line Include to")
+        info("your own ~/.ssh/config:")
+        info("")
+        info("    python deploy/fabric/fleetctl.py ssh-config --include")
+        info("")
+    info("Host keys for these entries are kept in")
+    info(f"    {ssh_known_hosts_path()}")
+    info("so a rebuilt slice cannot trip REMOTE HOST IDENTIFICATION HAS CHANGED")
+    info("against your own known_hosts; delete that file if it ever does.")
+
+
+# `logs` reads this many journal lines per unit unless --lines overrides it.
+LOG_LINES = 80
+KUBELET_LOG = "/var/lib/rancher/rke2/agent/logs/kubelet.log"
+
+
+def rke2_unit(name: str, cfg: Config) -> str:
+    """The systemd unit that carries RKE2 on this node."""
+    return "rke2-server" if name == cfg.control.name else "rke2-agent"
+
+
+def parse_nodes(raw: str | None, cfg: Config) -> list[str]:
+    """Validate --node against Config.nodes. None or "all" means every node.
+
+    Same contract as parse_only: a typo is refused with the valid names rather
+    than silently reading nothing, because "no output" from a logs command
+    reads as "the node is quiet", which is the opposite of the truth.
+    """
+    names = [n.name for n in cfg.nodes]
+    if raw is None or raw.strip().lower() == "all":
+        return names
+    wanted = {part.strip() for part in raw.split(",") if part.strip()}
+    if not wanted:
+        die("--node was given no names", f"Known nodes: {', '.join(names)}, or `all`.")
+    unknown = sorted(wanted - set(names))
+    if unknown:
+        die(
+            f"--node: unknown node(s) {', '.join(repr(u) for u in unknown)}",
+            f"Known nodes: {', '.join(names)}, or `all`.",
+        )
+    # Config order rather than the order typed, so two runs are comparable.
+    return [name for name in names if name in wanted]
+
+
+def cmd_logs(cfg: Config, args) -> None:
+    """Print what RKE2 left behind on each node. Reads only, creates nothing.
+
+    There is no install log to find. install.sh writes to stdout and stderr,
+    `remote()` captures both, and `up` prints them when the command fails --
+    so for a run still in flight, or one interrupted with Ctrl-C, that output
+    is simply gone. What does exist on the node, in the order that answers
+    "why is this taking so long":
+
+      1. the installer's temp directory. install.sh downloads the tarball into
+         /tmp/rke2-install.XXXX, so its size *is* the download progress, and a
+         size that does not change between two runs of this command is a
+         stalled transfer rather than a slow one.
+      2. whether the binary landed, which separates "still downloading" from
+         "installed but not starting".
+      3. systemd's own view of the unit: enabled, active, failed.
+      4. the unit's journal, and kubelet's log underneath it -- where a node
+         that installed cleanly but never joined says why.
+
+    Safe to run against a slice that `up` is working on right now, in a second
+    shell, and it needs no tunnel: the commands go over the bastion exactly
+    the way `up`'s do.
+    """
+    check_local(require_kubectl=False)
+    fablib = connect(cfg)
+    slice_ = find_slice(fablib, cfg.slice_name)
+    if slice_ is None:
+        die(f"no slice named '{cfg.slice_name}'",
+            "Nothing to read logs from. `status` says what exists.")
+
+    lines = getattr(args, "lines", None) or LOG_LINES
+    by_name = {n.get_name(): n for n in slice_.get_nodes()}
+
+    for name in parse_nodes(getattr(args, "node", None), cfg):
+        node = by_name.get(name)
+        if node is None:
+            warn(f"{name}: not in the slice")
+            continue
+
+        unit = rke2_unit(name, cfg)
+        stage(f"{name}  ({unit})")
+
+        # check=False throughout: every one of these is "report what is there",
+        # and a node mid-install answers most of them with nothing. Dying on
+        # the first empty answer would withhold the three that did answer.
+        download = remote(
+            node, "sudo du -sh /tmp/rke2-install.* 2>/dev/null || true",
+            check=False, timeout=PROBE_TIMEOUT,
+        )
+        info(f"installer temp dir: {download.strip() or '(none -- not downloading)'}")
+
+        version = remote(
+            node,
+            "sudo /usr/local/bin/rke2 --version 2>/dev/null | head -1"
+            " || true",
+            check=False, timeout=PROBE_TIMEOUT,
+        )
+        info(f"binary: {version.strip() or '(not installed yet)'}")
+
+        state = remote(
+            node,
+            f"systemctl is-enabled {unit} 2>/dev/null;"
+            f" systemctl is-active {unit} 2>/dev/null; true",
+            check=False, timeout=PROBE_TIMEOUT,
+        )
+        info(f"unit: {' / '.join(state.split()) or '(no such unit)'}")
+
+        journal = remote(
+            node, f"sudo journalctl -u {unit} -n {lines} --no-pager 2>&1 || true",
+            check=False,
+        )
+        print(journal.strip() or f"      (no journal for {unit} yet)")
+
+        kubelet = remote(
+            node, f"sudo tail -n {min(lines, 20)} {KUBELET_LOG} 2>/dev/null || true",
+            check=False,
+        )
+        if kubelet.strip():
+            info("kubelet (last lines):")
+            print(kubelet.strip())
 
 
 def harden_key_file(key: Path) -> None:
@@ -2642,7 +4089,7 @@ def cmd_reset(cfg: Config, args) -> None:
         # node was never reached. A surviving PGDATA is worse than a failed
         # reset: timescale/timescaledb honours POSTGRES_PASSWORD only at
         # initdb, so the next `up` mints a fresh fleet-db Secret that the old
-        # database ignores, and all twelve secretKeyRef consumers fail with
+        # database ignores, and every secretKeyRef consumer fails with
         # `password authentication failed for user "fleet"` -- which reads as a
         # Secret-plumbing bug, not a stale volume.
         warn("the reset did not fully complete, so the database may have"
@@ -2656,15 +4103,24 @@ def cmd_reset(cfg: Config, args) -> None:
         info("")
         info("Check and clear it by hand before the next `up`, or that `up`"
              " will")
-        info("mint a password the surviving Postgres ignores:")
+        info("mint a POSTGRES_PASSWORD the surviving Postgres ignores:")
         info("")
         info(f"    sudo rm -rf {LOCAL_PATH_ROOT}")
+        info("")
+        # The role passwords behave differently from the superuser's, and the
+        # difference decides whether a half-done reset is recoverable.
+        info("The role passwords are not affected the same way: migrate.sh")
+        info("issues ALTER ROLE for fleet_writer and grafana_ro on every run,")
+        info("so those converge on whatever the Secret says. It is")
+        info("POSTGRES_PASSWORD alone that initdb fixes permanently.")
         info("")
         info("Then rebuild with:  fleetctl.py up --only rke2,kubeconfig")
     else:
         ok("every node cleared, including the database volumes")
-        info("The next `up` mints a fresh fleet-db Secret and Postgres runs")
-        info("initdb against it, so the two agree.")
+        info("The next `up` mints a fresh fleet-db Secret -- all three")
+        info("passwords -- and Postgres runs initdb against POSTGRES_PASSWORD")
+        info("while migrate.sh ALTERs fleet_writer and grafana_ro to match, so")
+        info("all three agree.")
         info("rebuild with:  fleetctl.py up --only rke2,kubeconfig")
 
 
@@ -2892,7 +4348,9 @@ COMMANDS = {
     "up": cmd_up,
     "keys": cmd_keys,
     "status": cmd_status,
+    "logs": cmd_logs,
     "kubeconfig": cmd_kubeconfig,
+    "ssh-config": cmd_ssh_config,
     "tunnel": cmd_tunnel,
     "renew": cmd_renew,
     "reset": cmd_reset,
@@ -2916,7 +4374,13 @@ def main() -> None:
     parser.add_argument("--slice-name", default=None, help="default: fleetcontroller")
     parser.add_argument("--site", default=None, help="FABRIC site, e.g. STAR")
     parser.add_argument("--image", default=None, help="default: default_ubuntu_22")
-    parser.add_argument("--rke2-version", default=None, help="default: stable channel")
+    # default=None is load-bearing: it lets `Config.rke2_version`'s own default
+    # stand when the flag is absent, and the override block further down in
+    # main() tests for it. Going above v1.36.x breaks the `ingress-controller:`
+    # setting install_server writes -- see the block comment on
+    # `Config.rke2_version` in this file for the full failure and the pin.
+    parser.add_argument("--rke2-version", default=None,
+                        help="default: v1.36.7+rke2r1")
     parser.add_argument("--only", default=None,
                         help=f"comma-separated stages of `up`: "
                              f"{','.join(STAGE_NAMES)}")
@@ -2937,8 +4401,25 @@ def main() -> None:
     parser.add_argument("--yes", action="store_true",
                         help="destroy/reset: skip confirmation")
     parser.add_argument(
+        "--node", default=None,
+        help="logs: comma-separated node names, or `all` (default: all)",
+    )
+    parser.add_argument(
+        "--lines", type=int, default=None,
+        help=f"logs: journal lines per unit (default: {LOG_LINES})",
+    )
+    parser.add_argument(
         "--force", action="store_true",
         help="renew: allow a --days that shortens the current lease",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="ssh-config: print the Host entries instead of writing them",
+    )
+    parser.add_argument(
+        "--include", action="store_true",
+        help="ssh-config: also add a one-line Include to your own"
+             " ~/.ssh/config, so the aliases work without -F",
     )
     parser.add_argument(
         "--destroy-on-error", action="store_true",

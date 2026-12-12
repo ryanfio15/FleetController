@@ -1,9 +1,16 @@
-# `docs/` — the design record
+# `docs/` — the design record, and the final report
 
-One document, and it is the authoritative design record for the whole project:
-staging, risks, schema, security model, and a phase-by-phase plan.
+Two things live here. `TECHNICAL_PLAN.md` is the authoritative design record for
+the whole project: staging, risks, schema, security model, and a phase-by-phase
+plan. [`report/`](report/README.md) is the toolchain that builds the written
+final report from measurements taken on the real cluster.
 
-Parent: [repository README](../README.md)
+The difference is worth stating once. The plan says what the system is **meant**
+to do and why. The report says what it **actually did** when it was measured,
+and keeps the raw command output to prove it.
+
+Parent: [repository README](../README.md) · Child:
+[`report/`](report/README.md)
 
 ---
 
@@ -12,6 +19,7 @@ Parent: [repository README](../README.md)
 | File | Lines | What it is |
 |---|---|---|
 | `TECHNICAL_PLAN.md` | 836 | The technical plan |
+| [`report/`](report/README.md) | — | Builds `FleetController.docx`: the report script, the two figure scripts' output, and 22 files of raw measurement captures from the FABRIC cluster |
 
 ---
 

@@ -420,6 +420,13 @@ python -m pytest tests/ -q
 Expect roughly 720 passing and 3 skipped. The skips are deliberate: those tests
 need a live database and are inert until an integration environment exists.
 
+`requirements-dev.txt` is everything the tests need, and nothing else. There is
+a second file, `requirements-report.txt`, which pins `python-docx` and
+`matplotlib` for generating the written report
+([`docs/report/`](docs/report/README.md)). It is kept separate on purpose: the
+test and continuous-integration path should not grow a document toolchain it
+never uses, so install it only if you are rebuilding the report.
+
 **On Windows**, make sure Git's `bash` comes before WSL's on your `PATH`:
 
 ```powershell

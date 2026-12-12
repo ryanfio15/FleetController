@@ -268,7 +268,7 @@ assert_exit_criterion() {
 #   have named the root cause -- migrate.sh -- is the one that stayed quiet.
 #   This guard is the layer that refuses the apply before any of that happens.
 #
-# WHY fc.sh:391-394 IS NOT ENOUGH.
+# WHY fc.sh:553-556 IS NOT ENOUGH.
 #   That block copies .env.example to .env only when .env is ABSENT. It never
 #   reconciles an existing .env against the example, so a .env created before a
 #   key was added to .env.example stays silently short of that key forever.
@@ -285,7 +285,7 @@ assert_exit_criterion() {
 #
 # WHY THE FILE IS GREPPED AND NEVER SOURCED.
 #   Sourcing an operator's env file to validate it would execute whatever is in
-#   it, and `set -a; . ./.env; set +a` at fc.sh:395 is already a documented trap:
+#   it, and `set -a; . ./.env; set +a` at fc.sh:557 is already a documented trap:
 #   CLAUDE.md's quick reference records that `./fc.sh test` exports
 #   INGEST_ALLOW_INSECURE_IDENTITY=true into pytest and fails three identity
 #   tests. A validator that inherits that behaviour would be worse than no
@@ -329,7 +329,7 @@ assert_exit_criterion() {
 #     files; silently editing them would be worse than failing loudly.
 #   - It does NOT cover the FABRIC overlay. deploy/k8s/overlays/fabric seals its
 #     keys with kubeseal, and k8s-apply refuses the fabric overlay outright at
-#     fc.sh:799-814, so there is no call site for this check on that path. The
+#     fc.sh:979-994, so there is no call site for this check on that path. The
 #     fabric path therefore KEEPS the silent skip described above. The
 #     equivalent check would have to live in deploy/fabric/fleetctl.py, which
 #     this change does not touch at all; it is filed as a finding instead.
@@ -377,6 +377,168 @@ assert_env_keys() {
         echo "the key names in hand, instead of from inside a container log." >&2
         return 1
     fi
+    return 0
+}
+
+# --- kube-context preflight ------------------------------------------------
+# assert_kube_context <overlay>
+# Returns 0 when it is safe to apply <overlay> to the CURRENT kubectl context,
+# 1 otherwise. Diagnostics go to stderr; success is silent, for the same reason
+# assert_env_keys above is silent on the happy path -- k8s-apply is already
+# chatty and a guard that prints when nothing is wrong trains people to stop
+# reading it.
+#
+# It `return`s and never `exit`s, mirroring assert_env_keys and
+# assert_exit_criterion (fc.sh:185) so the caller owns the exit code and so the
+# function is testable by sourcing -- see the BASH_SOURCE guard below and
+# tests/unit/test_fc_sh.py. That is also why this is a function at all and why
+# it sits HERE: it must be defined above the `case` dispatch so the k8s-apply
+# arm can call it, and above the `return 0` in the BASH_SOURCE guard so that
+# sourcing fc.sh defines it and a test can drive it with no cluster present.
+#
+# THE INCIDENT THIS PREVENTS, concretely.
+#   The `kind` overlay was applied to the live five-node FABRIC cluster.
+#   K8S_OVERLAY defaults to `kind` (fc.sh:57) while KUBECONFIG pointed at
+#   FABRIC, and nothing in this script noticed: the apply succeeded, exit 0.
+#   The evidence afterwards:
+#     1. `:dev` image tags on every workload, which only the kind overlay
+#        produces -- the fabric overlay carries an IMAGE_TAG placeholder that
+#        fleetctl.py substitutes.
+#     2. A kustomize-hashed `fleet-db-<hash>` Secret, which ONLY the kind
+#        overlay's `secretGenerator` can produce. The fabric overlay has no
+#        secretGenerator at all; its sealed-secret entry is commented out in
+#        deploy/k8s/overlays/fabric/kustomization.yaml.
+#     3. Every Deployment lost its `nodeSelector`, because the kind overlay has
+#        no placement.yaml. Server-side the field was simply gone.
+#   The consequences of (3) and (2):
+#     - `processor` scheduled onto the cp-1 CONTROL-PLANE node.
+#     - `ingest` spread off the edge tier, i.e. off the node whose address is
+#       the only one in the server certificate.
+#     - The database roles' passwords diverged from the Secret the clients
+#       read, producing `FATAL: password authentication failed for user
+#       "fleet_writer"` and the same for `"fleet_api"`.
+#   Net: a 22-hour pipeline outage with 119k messages backed up in JetStream.
+#
+# WHY THE `kind-` PREFIX IS THE TEST.
+#   kind names its own contexts `kind-<cluster>` (KIND_CLUSTER defaults to
+#   `fleet`, so `kind-fleet`). Matching the prefix therefore needs no API
+#   round-trip: it reads local kubeconfig state only, which means the guard
+#   still works with the cluster's API server down or unreachable through a
+#   tunnel -- exactly the conditions under which someone is most likely to be
+#   fumbling contexts in the first place.
+#
+# ACCEPTED CONSEQUENCE: this also refuses a third, non-kind cluster -- a remote
+# dev cluster, a managed cluster, anything. That is CORRECT, not a bug. The
+# kind overlay's secretGenerator and its missing placement.yaml are wrong for
+# any cluster that is not the local kind one, not just for FABRIC.
+#
+# THE OVERRIDE: FC_ALLOW_FOREIGN_CONTEXT=1 skips the refusal and warns loudly.
+#   It exists because a RENAMED kind context must not be a dead end -- a
+#   developer who created their cluster outside ./fc.sh k8s-up, or renamed the
+#   context, would otherwise have no way through. It warns rather than passing
+#   silently because an override nobody can see in the output is an override
+#   nobody remembers using, and this is documented here rather than in the `#`
+#   help block at the top of this file, because inserting lines there shifts
+#   every fc.sh:NNN citation in the repository.
+#
+# DELIBERATELY NOT DONE:
+#   - An EXACT match against `kind-${KIND_CLUSTER}` was considered and
+#     rejected. KIND_CLUSTER is overridable (fc.sh:56), and a developer with a
+#     second kind cluster -- `kind-scratch` while `KIND_CLUSTER=fleet` -- would
+#     be blocked from applying to a cluster the overlay is entirely correct
+#     for. The prefix is the chosen trade: it catches the cross-cluster
+#     mistake, which is the expensive one, and tolerates the multi-kind case,
+#     which is harmless. To adopt the exact match, there would have to be a
+#     single canonical local cluster name that nothing overrides.
+#   - No inspection of the CLUSTER itself -- node count, a FABRIC-only node
+#     label, the RKE2 version. All of those need a reachable API server and a
+#     round-trip, and this guard must work before kubectl can talk to
+#     anything. A guard that fails open when the cluster is unreachable is not
+#     a guard.
+#   - Only the `kind` overlay is checked. The fabric overlay never reaches
+#     here: the k8s-apply arm exits 2 at its top (fc.sh:979-994). A future
+#     THIRD overlay has no known context-naming convention, so it is
+#     deliberately UNGUARDED rather than guessed at -- inventing a convention
+#     here would be a guard that refuses correct applies.
+#   - The read-only arms (k8s-diff, k8s-status, k8s-verify, k8s-psql, k8s-logs)
+#     and the image-only arms (k8s-build, k8s-load, k8s-push) are NOT guarded,
+#     for the same reason the DELIBERATELY NOT GUARDED paragraph in the
+#     k8s-apply arm gives about secret.env: guarding a read-only command would
+#     fail the very `k8s-diff` an operator ran to find out what is wrong, and
+#     reading the wrong cluster is recoverable in a way that writing to it is
+#     not. k8s-apply is the single point at which a wrong context becomes a
+#     wrong cluster.
+assert_kube_context() {
+    local overlay="${1:-}" ctx
+
+    # Not the kind overlay: nothing to check. See DELIBERATELY NOT DONE above
+    # -- fabric is already refused by the arm, and a third overlay has no
+    # convention to match against.
+    if [[ "$overlay" != "kind" ]]; then
+        return 0
+    fi
+
+    # ${FC_ALLOW_FOREIGN_CONTEXT:-} and not $FC_ALLOW_FOREIGN_CONTEXT: this
+    # script runs under `set -u`, so referencing an unset variable aborts the
+    # whole run instead of taking this branch.
+    if [[ "${FC_ALLOW_FOREIGN_CONTEXT:-}" == "1" ]]; then
+        ctx="$(kubectl config current-context 2>/dev/null || true)"
+        echo "FC_ALLOW_FOREIGN_CONTEXT=1: applying the '$overlay' overlay to" >&2
+        echo "context '${ctx:-<none>}' without checking it. You asked for this." >&2
+        return 0
+    fi
+
+    # A missing binary and an empty context read identically once you are
+    # looking at a blank string, so they are separated here. This one is a
+    # precondition failure, not a wrong-cluster failure.
+    if ! command -v kubectl >/dev/null 2>&1; then
+        echo "kubectl is not on PATH, so the current context cannot be read." >&2
+        echo "Install kubectl, or set FC_ALLOW_FOREIGN_CONTEXT=1 to skip this" >&2
+        echo "check -- though an apply is about to need kubectl anyway." >&2
+        return 1
+    fi
+
+    # `|| true` is load-bearing under `set -euo pipefail`: `kubectl config
+    # current-context` exits 1 when no current context is set, which would
+    # abort the script here and print none of the message below.
+    ctx="$(kubectl config current-context 2>/dev/null || true)"
+
+    if [[ -z "$ctx" ]]; then
+        echo "No current kubectl context is set, so there is nothing to apply" >&2
+        echo "the '$overlay' overlay to. Pick one:" >&2
+        echo >&2
+        echo "    kubectl config get-contexts" >&2
+        echo "    kubectl config use-context kind-$KIND_CLUSTER" >&2
+        return 1
+    fi
+
+    if [[ "$ctx" != kind-* ]]; then
+        echo "Refusing to apply the '$overlay' overlay to context '$ctx'." >&2
+        echo >&2
+        echo "The kind overlay is only correct for a kind cluster. Its" >&2
+        echo "secretGenerator mints a fresh fleet-db-<hash> Secret, and it has" >&2
+        echo "no placement.yaml, so applying it elsewhere strips every" >&2
+        echo "nodeSelector and rotates the database passwords out from under" >&2
+        echo "the clients that read them. That is a 22-hour outage on FABRIC:" >&2
+        echo "processor landed on the control-plane node and every client got" >&2
+        echo "FATAL: password authentication failed for user \"fleet_writer\"." >&2
+        echo >&2
+        echo "K8S_OVERLAY defaults to 'kind' (fc.sh:57) while KUBECONFIG can" >&2
+        echo "point anywhere, which is how the two get crossed." >&2
+        echo >&2
+        echo "To apply to kind, switch context:" >&2
+        echo "    kubectl config get-contexts" >&2
+        echo "    kubectl config use-context kind-$KIND_CLUSTER" >&2
+        echo >&2
+        echo "To deploy to FABRIC, use fleetctl.py, which fills the overlay's" >&2
+        echo "address placeholders from the live slice:" >&2
+        echo "    python deploy/fabric/fleetctl.py up --only app" >&2
+        echo >&2
+        echo "If '$ctx' really is a kind cluster under another name:" >&2
+        echo "    FC_ALLOW_FOREIGN_CONTEXT=1 ./fc.sh k8s-apply" >&2
+        return 1
+    fi
+
     return 0
 }
 
@@ -438,12 +600,12 @@ case "$cmd" in
     # ${GRAFANA_RO_PASSWORD} (line 310).
     #
     # ORDERING FACT: `.env` has ALREADY been sourced by `set -a; . ./.env;
-    # set +a` at fc.sh:395, before any case arm runs. This guard therefore
+    # set +a` at fc.sh:557, before any case arm runs. This guard therefore
     # cannot and does not prevent that export -- it prevents the build and the
     # start. Moving the guard earlier would not help either, since the export is
     # unconditional and happens for every subcommand.
     #
-    # The fresh-clone path is unaffected: when .env is absent, fc.sh:391-394
+    # The fresh-clone path is unaffected: when .env is absent, fc.sh:553-556
     # copies .env.example wholesale, so every key is present and this passes.
     #
     # exit 2, not 1: 2 is what die() uses in this script for a precondition or
@@ -688,6 +850,24 @@ case "$cmd" in
         # because no class matches, and 30080 serves nothing with no error
         # anywhere. Check `kubectl get ingressclass` before debugging Grafana.
         #
+        # That setting only works on RKE2 v1.36.x. The pin that holds it there
+        # is `Config.rke2_version` in deploy/fabric/fleetctl.py, currently
+        # v1.36.7+rke2r1, and the companion manifest that depends on the same
+        # pin is deploy/k8s/overlays/fabric/ingress-nginx-nodeport.yaml. On
+        # v1.37+ the setting is fatal rather than ignored: rke2-server exits 1
+        # on every start with the `ingress-nginx is no longer supported as a
+        # standalone ingress controller` fatal and systemd restart-loops it.
+        #
+        # Keep the two failures apart, because they are opposites and this
+        # script can only ever witness the first:
+        #   - wrong-but-accepted setting on v1.36 -> SILENT. No `nginx`
+        #     IngressClass, no error anywhere, 30080 serves nothing. That is
+        #     the failure the paragraph above describes.
+        #   - unsupported setting on v1.37+ -> LOUD, but it happens during
+        #     `fleetctl.py up` at the `systemctl enable --now rke2-server`
+        #     call, never here. There is no cluster at all, so nothing in this
+        #     branch runs.
+        #
         # local-path is NOT an RKE2 component. It ships with k3s; RKE2 ships no
         # storage provisioner at all, so `kubectl get sc` returns nothing and
         # every PVC the overlay declares -- nats, timescaledb, pg-backup --
@@ -810,6 +990,45 @@ case "$cmd" in
         echo >&2
         echo "Read-only commands (k8s-status, k8s-verify, k8s-psql, k8s-logs," >&2
         echo "k8s-scale) work against FABRIC with KUBECONFIG set." >&2
+        exit 2
+    fi
+    # Refuse the apply when the current kubectl context is not a kind context,
+    # BEFORE anything mutates the cluster. This is the layer that was missing
+    # when the kind overlay was applied to the live FABRIC cluster and the
+    # apply reported success: `:dev` tags everywhere, a kustomize-hashed
+    # fleet-db-<hash> Secret only the kind overlay's secretGenerator can
+    # produce, every nodeSelector gone because the kind overlay has no
+    # placement.yaml, processor on the cp-1 control-plane node, and `FATAL:
+    # password authentication failed for user "fleet_writer"` for 22 hours with
+    # 119k messages backed up in JetStream. See the full account on
+    # assert_kube_context above.
+    #
+    # PLACEMENT IS LOAD-BEARING, three ways:
+    #   - AFTER the fabric refusal above, so the fabric overlay keeps exiting 2
+    #     with its own message about fleetctl.py and never reaches a check that
+    #     is specific to kind. assert_kube_context returns 0 for any overlay
+    #     that is not `kind`, so this is belt and braces rather than the only
+    #     thing keeping fabric out.
+    #   - BEFORE the secret.env check below. A complete secret.env is
+    #     irrelevant if the target cluster is the wrong one, and the wrong
+    #     cluster is the more expensive of the two mistakes, so it is reported
+    #     first rather than behind a file-contents complaint.
+    #   - Above all BEFORE `k delete job migrate` below, the arm's first
+    #     mutating command. A guard that ran after it would already have
+    #     deleted the migrate Job on the wrong cluster, which is precisely the
+    #     damage it exists to prevent.
+    #
+    # k8s-up reaches this through `"$0" k8s-apply` near the end of this file,
+    # so the whole k8s-up sequence's apply step is covered without a second
+    # copy of the guard there.
+    #
+    # exit 2 for the same reason as the secret.env guard below and the `up`
+    # arm: a wrong kubectl context is a precondition failure, which is die()'s
+    # code. exit 1 is reserved for a failed assertion about a running stack
+    # (verify and k8s-verify).
+    if ! assert_kube_context "$K8S_OVERLAY"; then
+        # Nothing further printed on purpose: assert_kube_context has already
+        # named the context, the overlay, both remedies and the override.
         exit 2
     fi
     # Refuse the apply on a secret.env that is short of a key, BEFORE anything

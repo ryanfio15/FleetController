@@ -166,6 +166,75 @@ The overlay declares the simulator's replica count, so an apply scales the fleet
 back to it. For a fleet size that survives, edit `replicas` in the overlay —
 that is where "the fleet grows by changing one number" actually lives.
 
+### `k8s-apply` refuses to run against a cluster that is not `kind`
+
+`./fc.sh k8s-apply` reads `kubectl config current-context` before it touches
+anything. With `K8S_OVERLAY` at its default of `kind`, a context whose name does
+not begin with `kind-` is refused, with **exit code 2**, before any change is
+made to any cluster.
+
+**Why.** The kind overlay was once applied to the live five-node FABRIC cluster.
+`K8S_OVERLAY` defaults to `kind`, while `KUBECONFIG` can point anywhere, and on
+that day it pointed at FABRIC. **The apply succeeded and exited 0** — which is
+what made it expensive, because nothing warned anybody.
+
+The kind overlay has no `placement.yaml`, so every `nodeSelector` was stripped
+and the workloads scattered: the stream processor onto the control-plane node,
+ingest off the edge tier. The kind overlay also generates its own database
+Secret, so the database roles' passwords diverged from the Secret the clients
+were reading, and the pods logged:
+
+```
+FATAL: password authentication failed for user "fleet_writer"
+```
+
+The pipeline was down for **22 hours**, with **119,000 messages** backed up in
+the NATS JetStream buffer — the message buffer that sits between ingest and the
+stream processor.
+
+**What you see now.** The refusal names the context it found and gives both ways
+forward:
+
+```bash
+# if you meant the local kind cluster
+kubectl config get-contexts
+kubectl config use-context kind-fleet
+
+# if you meant FABRIC
+python deploy/fabric/fleetctl.py up --only app
+```
+
+**The escape hatch.** There is one, for exactly one situation: a genuine kind
+cluster whose context was **renamed**, so that a rename is not a dead end.
+
+```bash
+FC_ALLOW_FOREIGN_CONTEXT=1 ./fc.sh k8s-apply
+```
+
+It is **not** a way to overrule the check. It still prints a warning naming the
+context it is proceeding against, so the override appears in your output instead
+of hiding in your shell profile.
+
+| Name | Default | What it means | What changes if you set it |
+|---|---|---|---|
+| `FC_ALLOW_FOREIGN_CONTEXT` | unset | The exact value `1` skips the context check. No other value does anything — `true`, `yes` and `0` all leave the guard in place | You can apply the kind overlay to any cluster, including FABRIC. The guard will only warn, naming the context, instead of refusing. Use it for a renamed kind cluster and nothing else |
+
+**One honest limitation.** The check reads the context *name*, not the cluster.
+So it also refuses any other non-kind cluster — a managed cluster, a remote dev
+cluster. **That is intended:** the kind overlay's generated Secret and its
+missing `placement.yaml` are wrong for every cluster that is not the local kind
+one, not only for FABRIC. And it cannot tell a renamed kind cluster from a
+production one, which is precisely why the override exists and why it warns.
+
+The fabric overlay never reaches this check — `k8s-apply` already refuses that
+overlay outright, for a different reason. Both refusals are explained together
+in [`overlays/fabric/README.md`](overlays/fabric/README.md).
+
+This behaviour is covered by tests in `tests/unit/test_fc_sh.py`: the refusal,
+the silence on success, the override, the fact that only `1` opens it, and the
+guard's position in the `k8s-apply` sequence — it runs before the first command
+that changes the cluster. So it is checked, not folklore.
+
 ### Steady-state lag at 50 cars is about 40 pending, not 500
 
 The processor is comfortably faster than the fleet, so KEDA's
@@ -261,7 +330,7 @@ kubectl drain fleet-worker --ignore-daemonsets --delete-emptydir-data
 | Command | What it does |
 |---|---|
 | `./fc.sh k8s-up` | Everything: cluster, dependencies, build, load, apply |
-| `./fc.sh k8s-apply` | Re-render and apply the manifests, handling the Job and Ingress quirks |
+| `./fc.sh k8s-apply` | Re-render and apply the manifests, handling the Job and Ingress quirks. **Refuses with exit 2 if your kubectl context is not a `kind-*` one**, so the laptop overlay cannot reach a real cluster |
 | `./fc.sh k8s-status` | Watch the workloads come up |
 | `./fc.sh k8s-verify` | The exit criterion, through mutual TLS and the NodePort |
 | `./fc.sh k8s-scale N` | Scale the simulated fleet — **reverted by the next apply** |

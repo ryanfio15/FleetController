@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -1366,6 +1367,293 @@ def test_install_server_registers_the_token_it_read(capsys):
         fleetctl._SECRETS.discard(SENTINEL)
 
 
+# --------------------------------------------------------------------------- #
+# A-127 -- the fleet-db Secret carries the least-privilege role passwords
+# --------------------------------------------------------------------------- #
+
+
+class SecretRecorder:
+    """Records kubectl calls and answers `get secret fleet-db -o json`."""
+
+    def __init__(self, exists=False, keys=()):
+        self.calls: list[list[str]] = []
+        self.exists = exists
+        self.keys = list(keys)
+
+    def __call__(self, args, check=True, quiet=False, stdin=None, **kw):
+        self.calls.append(list(args))
+        joined = " ".join(args)
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        result = Result()
+        if "get secret" in joined:
+            if not self.exists:
+                result.returncode = 1
+            else:
+                result.stdout = json.dumps(
+                    {"data": {k: "eHh4" for k in self.keys}})
+        return result
+
+    def literals(self) -> dict:
+        """{key: value} from any --from-literal on a create call."""
+        out = {}
+        for call in self.calls:
+            for arg in call:
+                if arg.startswith("--from-literal="):
+                    key, _, value = arg[len("--from-literal="):].partition("=")
+                    out[key] = value
+        return out
+
+    def patched(self) -> dict:
+        """stringData from a `patch secret` call, if any."""
+        for call in self.calls:
+            if "patch" in call and "--type=merge" in call:
+                payload = json.loads(call[call.index("-p") + 1])
+                return payload.get("stringData") or {}
+        return {}
+
+    @property
+    def verbs(self):
+        return [" ".join(c) for c in self.calls]
+
+
+EXPECTED_SECRET_KEYS = {
+    "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB",
+    "FLEET_WRITER_PASSWORD", "FLEET_API_PASSWORD", "GRAFANA_RO_PASSWORD",
+}
+
+
+def test_a_new_secret_carries_every_key_the_manifests_reference(monkeypatch):
+    """A FABRIC deploy must not come up missing FLEET_WRITER_PASSWORD.
+
+    kind composes this Secret from secret.env; FABRIC mints it here. When the
+    processor moved to `fleet_writer`, only the kind side was extended -- so on
+    FABRIC the Secret lacked the key and the processor could not start.
+
+    The identical failure then recurred with FLEET_API_PASSWORD: same cause,
+    kind's secret.env.example extended and fleetctl.py's DB_SECRET_GENERATED
+    not. The only visible hint was `generated the fleet-db secret with 3
+    password(s)`, which reads like success; the real symptoms were fleet-api
+    pods in CreateContainerConfigError against the REQUIRED secretKeyRef in
+    deploy/k8s/base/fleet-api.yaml, and the migrate Job exiting 1 because
+    migration 004 creates the `fleet_api` role that db/migrate.sh then cannot
+    set a password for. Hence this assertion compares the WHOLE key set, not
+    just the keys someone remembered.
+    """
+    recorder = SecretRecorder(exists=False)
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+
+    literals = recorder.literals()
+    assert set(literals) == EXPECTED_SECRET_KEYS
+    assert literals["POSTGRES_USER"] == "fleet"
+    assert literals["POSTGRES_DB"] == "fleet"
+    for key in ("POSTGRES_PASSWORD", "FLEET_WRITER_PASSWORD",
+                "FLEET_API_PASSWORD", "GRAFANA_RO_PASSWORD"):
+        assert len(literals[key]) >= 20, key
+    for value in literals.values():
+        fleetctl._SECRETS.discard(value)
+
+
+def test_the_key_names_match_the_kind_template_exactly():
+    """A divergence here makes FABRIC and kind behave differently.
+
+    db/migrate.sh issues `ALTER ROLE <role> PASSWORD :'pw'` from these exact
+    variable names, so this is a contract and not a label.
+    """
+    template = (ROOT / "deploy/k8s/overlays/kind/secret.env.example").read_text()
+    for key, _who in fleetctl.DB_SECRET_GENERATED:
+        assert f"{key}=" in template, f"{key} missing from secret.env.example"
+    for key, _value in fleetctl.DB_SECRET_LITERALS:
+        assert f"{key}=" in template
+
+
+def test_the_password_keys_are_the_same_set_on_both_sides():
+    """INVARIANT: the password key names in fleetctl.py and in
+    deploy/k8s/overlays/kind/secret.env.example are ONE contract, in both
+    directions.
+
+    MECHANISM: db/migrate.sh issues `ALTER ROLE <role> PASSWORD :'pw'` from
+    these exact variable names, so the names are the interface, not labels.
+
+    BLAST RADIUS: kind composes the fleet-db Secret from secret.env; FABRIC
+    mints it in `ensure_db_secret` in deploy/fabric/fleetctl.py. A divergence
+    therefore makes the two environments behave differently, and ONLY FABRIC
+    breaks -- which is the worst shape for this bug, because the environment
+    everybody develops against stays green.
+
+    This exact divergence has now happened TWICE: first FLEET_WRITER_PASSWORD,
+    then FLEET_API_PASSWORD. Both times the template was extended and
+    DB_SECRET_GENERATED was not.
+
+    WHY THIS EXISTS ALONGSIDE `test_the_key_names_match_the_kind_template_exactly`:
+    that test is ONE-DIRECTIONAL. It iterates DB_SECRET_GENERATED and asserts
+    each key appears in the template, so a key present in the template but
+    MISSING from the tuple passes it. That is precisely how FLEET_API_PASSWORD
+    got through. This test asserts SET EQUALITY, so either side gaining a key
+    alone is a failure.
+
+    Both sides are derived, never hardcoded: hardcoding a third copy of the
+    key list would just be another place to forget.
+    """
+    template = (ROOT / "deploy/k8s/overlays/kind/secret.env.example").read_text()
+    # Real assignment lines only. The file's banner quotes `#     FLEET_API_PASSWORD=`
+    # and `Error: couldn't find key FLEET_WRITER_PASSWORD in Secret` inside
+    # comments, so a substring search would match prose and make this vacuous.
+    # Anchored at start of line, no leading `#` or whitespace permitted.
+    assigned = set(re.findall(r"^([A-Z][A-Z0-9_]*)=", template, re.MULTILINE))
+
+    # POSTGRES_USER and POSTGRES_DB are non-secret literals and live in
+    # DB_SECRET_LITERALS, not DB_SECRET_GENERATED, so compare the password
+    # keys only. POSTGRES_PASSWORD ends in _PASSWORD and does belong to the
+    # generated set, so this is four keys on each side.
+    template_passwords = {k for k in assigned if k.endswith("_PASSWORD")}
+
+    # Non-vacuity, asserted BEFORE the equality. If the file is moved, renamed,
+    # emptied, or reformatted so the regex stops matching, the parse yields an
+    # empty set and the equality below would fail for a reason that looks like
+    # a broken contract. Fail here instead, saying the parse is what broke.
+    assert len(template_passwords) >= 4, (
+        "parsed no usable password assignments from "
+        "deploy/k8s/overlays/kind/secret.env.example -- the file moved or its "
+        f"format changed; this test parsed {sorted(assigned)}"
+    )
+
+    generated = {name for name, _ in fleetctl.DB_SECRET_GENERATED}
+    assert generated == template_passwords, (
+        "fleetctl.DB_SECRET_GENERATED and secret.env.example disagree. Only in "
+        f"fleetctl.py: {sorted(generated - template_passwords)}; only in the "
+        f"template: {sorted(template_passwords - generated)}"
+    )
+
+
+def test_the_three_role_passwords_are_all_different(monkeypatch):
+    """Reusing POSTGRES_PASSWORD would hand the roles the superuser credential."""
+    recorder = SecretRecorder(exists=False)
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+    literals = recorder.literals()
+    secrets_only = [literals[k] for k, _ in fleetctl.DB_SECRET_GENERATED]
+    assert len(set(secrets_only)) == len(secrets_only)
+    for value in literals.values():
+        fleetctl._SECRETS.discard(value)
+
+
+def test_fleet_exporter_gets_no_password(monkeypatch):
+    """Deliberate, and documented in 004: it connects over loopback `trust`."""
+    generated = {k for k, _ in fleetctl.DB_SECRET_GENERATED}
+    assert not any("EXPORTER" in k for k in generated)
+
+
+def test_every_generated_password_is_scrubbed_from_messages(monkeypatch, capsys):
+    """C-028 must cover all three credentials, not just the first."""
+    recorder = SecretRecorder(exists=False)
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+    capsys.readouterr()
+
+    values = [recorder.literals()[k] for k, _ in fleetctl.DB_SECRET_GENERATED]
+    try:
+        for value in values:
+            fleetctl.warn(f"CalledProcessError: ... --from-literal=X={value}")
+        out = capsys.readouterr().out
+        for value in values:
+            assert value not in out
+        assert out.count(fleetctl.REDACTED) >= len(values)
+    finally:
+        for value in values:
+            fleetctl._SECRETS.discard(value)
+
+
+def test_a_complete_existing_secret_is_left_alone(monkeypatch, capsys):
+    recorder = SecretRecorder(exists=True, keys=EXPECTED_SECRET_KEYS)
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+    assert not recorder.literals()
+    assert not recorder.patched()
+    assert "leaving it alone" in capsys.readouterr().out
+
+
+def test_an_old_secret_is_completed_without_touching_postgres_password(
+        monkeypatch, capsys):
+    """The C-007 hazard, in the one place it could still bite.
+
+    A cluster created before migration 004 has a three-key Secret. The three
+    role passwords must be added; POSTGRES_PASSWORD must NOT be regenerated,
+    because the timescale entrypoint reads it only at initdb and the existing
+    PGDATA would reject a fresh value.
+    """
+    recorder = SecretRecorder(
+        exists=True, keys={"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"})
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+
+    patched = recorder.patched()
+    assert set(patched) == {"FLEET_WRITER_PASSWORD", "FLEET_API_PASSWORD",
+                            "GRAFANA_RO_PASSWORD"}
+    assert "POSTGRES_PASSWORD" not in patched
+    out = capsys.readouterr().out
+    assert "missing" in out
+    assert "left untouched" in out
+    assert "initdb" in out  # explains why the superuser key was spared
+    for value in patched.values():
+        fleetctl._SECRETS.discard(value)
+
+
+def test_a_partially_completed_secret_only_gains_what_it_lacks(monkeypatch):
+    """An existing Secret gains ONLY the keys it lacks; present keys are never
+    re-minted -- C-007: re-minting POSTGRES_PASSWORD against surviving PGDATA
+    authenticates against nothing and locks the database out.
+    """
+    recorder = SecretRecorder(
+        exists=True,
+        keys={"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB",
+              "FLEET_WRITER_PASSWORD"})
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+    patched = recorder.patched()
+    assert set(patched) == {"FLEET_API_PASSWORD", "GRAFANA_RO_PASSWORD"}
+    for value in patched.values():
+        fleetctl._SECRETS.discard(value)
+
+
+def test_an_unreadable_existing_secret_is_not_patched_blind(monkeypatch):
+    """Garbage from `get -o json` must not provoke a rewrite."""
+    class Garbled(SecretRecorder):
+        def __call__(self, args, **kw):
+            result = super().__call__(args, **kw)
+            if "get secret" in " ".join(args):
+                result.stdout = "not json"
+            return result
+
+    recorder = Garbled(exists=True)
+    monkeypatch.setattr(fleetctl, "kubectl", recorder)
+    fleetctl.ensure_db_secret()
+    assert not recorder.patched()
+    assert not recorder.literals()
+
+
+def test_the_reset_summary_is_honest_about_all_three_credentials(
+        monkeypatch, capsys):
+    """C-007 with three keys: the role passwords and the superuser's differ."""
+    _reset_with_residue(monkeypatch, {})
+    clean = capsys.readouterr().out
+    assert "all three" in clean
+    assert "initdb" in clean
+
+    _reset_with_residue(monkeypatch, {"state-1": "4"})
+    dirty = capsys.readouterr().out
+    assert "may have survived" in dirty
+    # It must distinguish: ALTER ROLE converges the role passwords, initdb does
+    # not converge POSTGRES_PASSWORD.
+    assert "ALTER ROLE" in dirty
+    assert "POSTGRES_PASSWORD alone" in dirty
+
+
 # --- C-028: the generated DB password must not reach an error message ------ #
 
 
@@ -2169,4 +2457,1417 @@ class _Args:
         self.days = 14
         self.force = False
         self.destroy_on_error = False
+        self.node = None
+        self.lines = None
         self.__dict__.update(kw)
+
+
+# --------------------------------------------------------------------------- #
+# Credential-bundle discovery
+#
+# The bundle lives outside the checkout, so these tests build a fake one in a
+# tmp_path and assert that the rc file is found and that its $HOME-relative
+# paths resolve into the bundle rather than into the real home directory.
+# --------------------------------------------------------------------------- #
+
+
+# The autouse fixture above stubs check_local out for every other test in this
+# file; these tests are the ones that have to run the real thing.
+_REAL_CHECK_LOCAL = fleetctl.check_local
+
+
+def _make_bundle(root: Path, rc_name: str = ".fabric/fabric_rc") -> Path:
+    """A credential bundle shaped like the one the FABRIC portal hands out."""
+    (root / ".fabric").mkdir(parents=True, exist_ok=True)
+    (root / ".ssh").mkdir(parents=True, exist_ok=True)
+    (root / ".fabric" / "id_token.json").write_text("{}")
+    for key in ("fabric-bastion-key", "slice_key", "slice_key.pub"):
+        (root / ".ssh" / key).write_text("key")
+    rc = root / rc_name
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    rc.write_text(
+        "#!/usr/bin/env bash\n"
+        "\n"
+        "export FABRIC_PROJECT_ID=a-guid\n"
+        "export FABRIC_TOKEN_LOCATION=$HOME/.fabric/id_token.json\n"
+        "export FABRIC_BASTION_USERNAME=user_0000012345\n"
+        "export FABRIC_BASTION_KEY_LOCATION=${HOME}/.ssh/fabric-bastion-key\n"
+        "export FABRIC_SLICE_PRIVATE_KEY_FILE=~/.ssh/slice_key\n"
+        "export FABRIC_SLICE_PUBLIC_KEY_FILE=.ssh/slice_key.pub\n"
+    )
+    return rc
+
+
+@pytest.fixture
+def clean_fabric_env(monkeypatch):
+    """No FABRIC_* leaking in from the developer's own shell."""
+    for key in list(os.environ):
+        if key.startswith("FABRIC_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+def test_rc_found_in_sibling_of_checkout(monkeypatch, tmp_path, clean_fabric_env):
+    """The default location: a `fabric/` directory beside the repository."""
+    checkout = tmp_path / "FleetController"
+    checkout.mkdir()
+    rc = _make_bundle(tmp_path / "fabric")
+    monkeypatch.setattr(fleetctl, "ROOT", checkout)
+    monkeypatch.setattr(fleetctl, "info", lambda *a, **k: None)
+
+    fleetctl.load_fabric_rc()
+
+    assert os.environ["FABRIC_PROJECT_ID"] == "a-guid"
+    assert os.environ["FABRIC_HOME"] == str(rc.parent.parent)
+
+
+def test_home_relative_paths_resolve_into_the_bundle(
+    monkeypatch, tmp_path, clean_fabric_env
+):
+    """$HOME, ${HOME}, ~ and a bare relative path all mean the bundle.
+
+    This is the whole reason the parser does any expansion: the portal's rc
+    file writes every path as $HOME/..., and the real home is not where the
+    bundle is.
+    """
+    bundle = tmp_path / "fabric"
+    _make_bundle(bundle)
+    monkeypatch.setattr(fleetctl, "ROOT", tmp_path / "FleetController")
+    monkeypatch.setattr(fleetctl, "info", lambda *a, **k: None)
+
+    fleetctl.load_fabric_rc()
+
+    assert Path(os.environ["FABRIC_TOKEN_LOCATION"]) == bundle / ".fabric/id_token.json"
+    assert (
+        Path(os.environ["FABRIC_BASTION_KEY_LOCATION"])
+        == bundle / ".ssh/fabric-bastion-key"
+    )
+    assert Path(os.environ["FABRIC_SLICE_PRIVATE_KEY_FILE"]) == bundle / ".ssh/slice_key"
+    assert (
+        Path(os.environ["FABRIC_SLICE_PUBLIC_KEY_FILE"])
+        == bundle / ".ssh/slice_key.pub"
+    )
+    # Every path check in check_local now passes against the real files.
+    monkeypatch.setattr(fleetctl, "ok", lambda *a, **k: None)
+    _REAL_CHECK_LOCAL(require_kubectl=False)
+
+
+def test_non_path_values_are_not_turned_into_paths(
+    monkeypatch, tmp_path, clean_fabric_env
+):
+    """Only *_LOCATION / *_FILE / *_DIR are filenames. A GUID is not."""
+    _make_bundle(tmp_path / "fabric")
+    monkeypatch.setattr(fleetctl, "ROOT", tmp_path / "FleetController")
+    monkeypatch.setattr(fleetctl, "info", lambda *a, **k: None)
+
+    fleetctl.load_fabric_rc()
+
+    assert os.environ["FABRIC_PROJECT_ID"] == "a-guid"
+    assert os.environ["FABRIC_BASTION_USERNAME"] == "user_0000012345"
+
+
+def test_fabric_home_env_overrides_the_search(monkeypatch, tmp_path, clean_fabric_env):
+    bundle = tmp_path / "elsewhere"
+    _make_bundle(bundle)
+    _make_bundle(tmp_path / "fabric")  # would otherwise win
+    (tmp_path / "fabric" / ".fabric" / "fabric_rc").write_text(
+        "export FABRIC_PROJECT_ID=the-wrong-one\n"
+    )
+    monkeypatch.setattr(fleetctl, "ROOT", tmp_path / "FleetController")
+    monkeypatch.setattr(fleetctl, "info", lambda *a, **k: None)
+    monkeypatch.setenv("FABRIC_HOME", str(bundle))
+
+    fleetctl.load_fabric_rc()
+
+    assert os.environ["FABRIC_PROJECT_ID"] == "a-guid"
+
+
+def test_fabric_rc_env_names_a_file_directly(monkeypatch, tmp_path, clean_fabric_env):
+    """FABRIC_RC wins, and its bundle is inferred from where the file sits."""
+    bundle = tmp_path / "elsewhere"
+    rc = _make_bundle(bundle)
+    monkeypatch.setattr(fleetctl, "ROOT", tmp_path / "FleetController")
+    monkeypatch.setattr(fleetctl, "info", lambda *a, **k: None)
+    monkeypatch.setenv("FABRIC_RC", str(rc))
+
+    fleetctl.load_fabric_rc()
+
+    assert Path(os.environ["FABRIC_TOKEN_LOCATION"]) == bundle / ".fabric/id_token.json"
+
+
+def test_shell_exports_win_over_the_rc_file(monkeypatch, tmp_path, clean_fabric_env):
+    _make_bundle(tmp_path / "fabric")
+    monkeypatch.setattr(fleetctl, "ROOT", tmp_path / "FleetController")
+    monkeypatch.setattr(fleetctl, "info", lambda *a, **k: None)
+    monkeypatch.setenv("FABRIC_PROJECT_ID", "from-the-shell")
+
+    fleetctl.load_fabric_rc()
+
+    assert os.environ["FABRIC_PROJECT_ID"] == "from-the-shell"
+
+
+def test_missing_rc_file_names_every_location_searched(
+    monkeypatch, tmp_path, clean_fabric_env, capsys
+):
+    """The error this replaced pointed only at ~/.fabric_rc."""
+    monkeypatch.setattr(fleetctl, "ROOT", tmp_path / "FleetController")
+    monkeypatch.setattr(fleetctl.Path, "home", staticmethod(lambda: tmp_path / "home"))
+
+    with pytest.raises(SystemExit):
+        _REAL_CHECK_LOCAL(require_kubectl=False)
+
+    captured = capsys.readouterr()
+    out = captured.out + captured.err
+    assert str(tmp_path / "fabric" / ".fabric" / "fabric_rc") in out
+    assert "FABRIC_HOME" in out
+
+
+def test_bad_fabric_rc_env_is_reported_not_ignored(
+    monkeypatch, tmp_path, clean_fabric_env
+):
+    monkeypatch.setenv("FABRIC_RC", str(tmp_path / "nope"))
+    with pytest.raises(SystemExit):
+        fleetctl.load_fabric_rc()
+
+
+# --------------------------------------------------------------------------- #
+# fablib's mixed-separator ssh_config path
+# --------------------------------------------------------------------------- #
+
+
+def test_ssh_config_path_uses_one_separator(monkeypatch, tmp_path):
+    """fablib joins a native HOME to hardcoded "/" and prints the seam.
+
+    The assertions are written against os.sep rather than "\\" so this test
+    says the same thing on Windows, where the bug shows, and on the Linux
+    runner, where the two separators already agree.
+    """
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("FABRIC_BASTION_SSH_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("FABRIC_SSH_COMMAND_LINE", raising=False)
+
+    fleetctl.normalize_fablib_ssh_paths()
+
+    expected = str(home / "work" / "fabric_config" / "ssh_config")
+    assert os.environ["FABRIC_BASTION_SSH_CONFIG_FILE"] == expected
+    # The path fablib would have built itself, for contrast: this is the value
+    # the override exists to replace.
+    assert expected != f"{home}/work/fabric_config/ssh_config" or os.sep == "/"
+
+    command = os.environ["FABRIC_SSH_COMMAND_LINE"]
+    assert f" -F {expected} " in command
+    # The jinja placeholders fablib renders per node have to survive intact.
+    assert "{{ _self_.private_ssh_key_file }}" in command
+    assert "{{ _self_.username }}@{{ _self_.management_ip }}" in command
+
+
+def test_ssh_config_path_does_not_override_an_explicit_one(monkeypatch, tmp_path):
+    """An rc file or a shell export still wins."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("FABRIC_BASTION_SSH_CONFIG_FILE", "/somewhere/else/ssh_config")
+    monkeypatch.setenv("FABRIC_SSH_COMMAND_LINE", "ssh -F /somewhere/else/ssh_config")
+
+    fleetctl.normalize_fablib_ssh_paths()
+
+    assert os.environ["FABRIC_BASTION_SSH_CONFIG_FILE"] == "/somewhere/else/ssh_config"
+    assert os.environ["FABRIC_SSH_COMMAND_LINE"] == "ssh -F /somewhere/else/ssh_config"
+
+
+# --------------------------------------------------------------------------- #
+# The RKE2 installer's retry loop
+#
+# A mid-download reset from GitHub's CDN (curl 56) failed a whole `up` five VMs
+# in. These tests cover the retry and, more importantly, the exit-status
+# plumbing it has to preserve: `remote()` reads the status from a trailing
+# printf, so the loop must not call `exit`.
+# --------------------------------------------------------------------------- #
+
+
+def _installer_script(cmd: str) -> str:
+    """The shell script inside `sh -c '...'`."""
+    assert cmd.startswith("sh -c '") and cmd.endswith("'"), cmd
+    return cmd[len("sh -c '"):-1]
+
+
+def _installer_line(cmd: str, prefix: str) -> str:
+    return next(l for l in cmd.splitlines() if l.strip().startswith(prefix))
+
+
+def test_installer_command_starts_with_a_program():
+    """fablib prepends `sudo timeout ... <cmd>`, so token one must be exec-able.
+
+    This is the invariant the first retry attempt broke: a loop starting with
+    `status=0` made timeout fail, and the unprivileged remainder then died on
+    a root-owned /tmp/rke2-install.sh with CURLE_WRITE_ERROR.
+    """
+    cmd = fleetctl.rke2_install_command(fleetctl.Config())
+    assert cmd.split()[0] == "sh"
+    fleetctl.check_executable_first(cmd)  # does not die
+
+
+def test_remote_rejects_a_command_that_timeout_cannot_exec(capsys):
+    for bad in ("status=0\nattempt=1", "while true; do :; done", "FOO=bar sh -c :"):
+        with pytest.raises(SystemExit):
+            fleetctl.check_executable_first(bad)
+    out = capsys.readouterr()
+    assert "sh -c" in out.out + out.err
+
+    # The shapes already in use stay legal.
+    for good in ("sudo tee /etc/rancher/rke2/config.yaml", "ip -4 -o addr show",
+                 "sh -c 'status=0'"):
+        fleetctl.check_executable_first(good)
+
+
+def test_installer_command_keeps_the_status_sentinel_reachable():
+    """A bare `exit` would skip remote()'s printf and lose curl's status."""
+    script = _installer_script(fleetctl.rke2_install_command(fleetctl.Config()))
+
+    assert script.splitlines()[-1] == "(exit $status)"
+    assert not re.search(r"^\s*exit\s", script, re.M)
+    # And the sentinel still parses off the end once remote() appends it.
+    body, rc = fleetctl._split_rc(
+        f"installer output\n\n{fleetctl._RC_SENTINEL}56\n"
+    )
+    assert rc == 56
+
+
+def test_installer_command_pins_the_version_on_every_attempt():
+    """The env assignments have to be inside the loop, not before it."""
+    cfg = fleetctl.Config(rke2_version="v1.33.1+rke2r1")
+    cmd = fleetctl.rke2_install_command(cfg)
+    run = _installer_line(cmd, "curl")
+    assert "INSTALL_RKE2_VERSION=v1.33.1+rke2r1" in run
+    assert "INSTALL_RKE2_TYPE" not in run
+
+    agent = _installer_line(fleetctl.rke2_install_command(cfg, agent=True), "curl")
+    assert "INSTALL_RKE2_TYPE=agent" in agent
+
+
+def test_the_default_rke2_version_is_a_concrete_v1_36_pin():
+    """INVARIANT: Config.rke2_version defaults to a concrete v1.36.x pin.
+
+    Not "" and not a channel name. "" means the RKE2 installer's `stable`
+    channel, and a floating channel is the bug, not a convenience: `stable`
+    moved to v1.37.3+rke2r1 on its own and broke `up` with NO change in this
+    repository at all. So this is a reproducibility requirement, not a style
+    preference -- with a floating channel, two runs of the same commit install
+    different Kubernetes versions.
+
+    FAILURE MODE GUARDED: RKE2 v1.37 REMOVED standalone
+    `ingress-controller: [ingress-nginx]`, which `install_server` writes into
+    the server config. On v1.37+ rke2-server exits 1 on EVERY start with
+    `level=fatal msg="ingress-nginx is no longer supported as a standalone
+    ingress controller..."`, systemd restart-loops it, and `up` dies at the
+    `systemctl enable --now rke2-server` call.
+
+    WHY v1.36 SPECIFICALLY, not merely "non-empty": that ingress-controller
+    block is only accepted on v1.36.x. A test asserting only non-emptiness
+    would pass on a v1.37 pin and miss the exact regression this exists for.
+    Raising this pin therefore requires re-expressing both the
+    `ingress-controller:` block in deploy/fabric/fleetctl.py and
+    deploy/k8s/overlays/fabric/ingress-nginx-nodeport.yaml in the same change.
+
+    Full account: the block comment on `Config.rke2_version` in
+    deploy/fabric/fleetctl.py.
+    """
+    pinned = fleetctl.Config().rke2_version
+    assert pinned, (
+        "rke2_version defaults to a falsy value, which means the installer's "
+        "floating `stable` channel -- see Config.rke2_version's comment"
+    )
+    assert re.fullmatch(r"v1\.36\.\d+\+rke2r\d+", pinned), (
+        f"rke2_version default is {pinned!r}; it must be a concrete v1.36.x "
+        "RKE2 version. v1.37+ makes the ingress-controller setting fatal."
+    )
+
+
+def test_installer_wall_timeout_covers_every_attempt():
+    """node.execute takes one timeout and the loop runs inside it."""
+    assert fleetctl.INSTALL_WALL_TIMEOUT >= (
+        fleetctl.INSTALL_ATTEMPTS * fleetctl.INSTALL_TIMEOUT
+        + (fleetctl.INSTALL_ATTEMPTS - 1) * fleetctl.INSTALL_RETRY_DELAY
+    )
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="no POSIX sh on PATH")
+def test_installer_retry_loop_semantics(tmp_path):
+    """Run the generated loop under a real sh, with the download stubbed.
+
+    The three cases that matter: a persistent failure reports curl's own
+    status rather than 1, a transient one succeeds without reporting failure,
+    and a first-attempt success does not retry.
+    """
+    inner = _installer_script(fleetctl.rke2_install_command(fleetctl.Config()))
+    download = _installer_line(inner, "curl")
+
+    cases = [
+        ("  false_56", 56, fleetctl.INSTALL_ATTEMPTS),
+        ('  if [ "$attempt" -lt 3 ]; then false_56; else true; fi', 0, 2),
+        ("  true", 0, 0),
+    ]
+    for stub, want_rc, want_retries in cases:
+        script = (
+            "false_56() { return 56; }\n"
+            + inner.replace(download, stub)
+                   .replace(f"sleep {fleetctl.INSTALL_RETRY_DELAY}", ":")
+                   .replace("rm -f /tmp/rke2-install.sh", ":")
+            + '\nprintf "\\n' + fleetctl._RC_SENTINEL + '%s\\n" "$?"'
+        )
+        path = tmp_path / "probe.sh"
+        path.write_text(script, newline="\n")
+        result = subprocess.run(
+            [shutil.which("sh"), str(path)], capture_output=True, text=True
+        )
+        _, rc = fleetctl._split_rc(result.stdout)
+        assert rc == want_rc, (stub, result.stdout, result.stderr)
+        assert result.stderr.count("failed") == want_retries, (stub, result.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# `logs`
+#
+# Read-only by construction: the command exists to answer "why is the install
+# taking so long" while `up` is still running in another shell, so a test that
+# it mutates nothing is as important as one that it reads the right unit.
+# --------------------------------------------------------------------------- #
+
+
+def test_parse_nodes_defaults_to_every_node():
+    cfg = fleetctl.Config()
+    names = [n.name for n in cfg.nodes]
+    assert fleetctl.parse_nodes(None, cfg) == names
+    assert fleetctl.parse_nodes("all", cfg) == names
+    assert fleetctl.parse_nodes(" ALL ", cfg) == names
+
+
+def test_parse_nodes_returns_config_order_not_typed_order():
+    """So two runs of `logs` are comparable line for line."""
+    cfg = fleetctl.Config()
+    assert fleetctl.parse_nodes("state-1,cp-1", cfg) == ["cp-1", "state-1"]
+
+
+def test_parse_nodes_refuses_a_typo_rather_than_reading_nothing(capsys):
+    cfg = fleetctl.Config()
+    for bad in ("cp1", "cp-1,worker-9", ","):
+        with pytest.raises(SystemExit):
+            fleetctl.parse_nodes(bad, cfg)
+    out = capsys.readouterr()
+    assert "cp-1" in out.out + out.err  # the valid names are offered
+
+
+def test_logs_reads_the_server_unit_on_cp1_and_the_agent_unit_elsewhere(
+        monkeypatch, capsys):
+    nodes = five_nodes()
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(FakeSlice(nodes=nodes)))
+
+    fleetctl.cmd_logs(fleetctl.Config(), _Args())
+
+    by_name = {n.name: n for n in nodes}
+    cp1 = "\n".join(by_name["cp-1"].commands)
+    assert "journalctl -u rke2-server" in cp1
+    assert "rke2-agent" not in cp1
+    for name in ("edge-1", "worker-1", "worker-2", "state-1"):
+        joined = "\n".join(by_name[name].commands)
+        assert "journalctl -u rke2-agent" in joined
+        assert "rke2-server" not in joined
+
+
+def test_logs_mutates_nothing(monkeypatch):
+    nodes = five_nodes()
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(FakeSlice(nodes=nodes)))
+
+    fleetctl.cmd_logs(fleetctl.Config(), _Args())
+
+    for node in nodes:
+        for cmd in node.commands:
+            # `sh /tmp/...` needs the lookbehind: `du -sh /tmp/rke2-install.*`
+            # is a read and would otherwise match.
+            assert not re.search(r"\b(tee|rm|systemctl (restart|start|stop))\b"
+                                 r"|(?<![-\w])sh /tmp/rke2-install", cmd), cmd
+        assert node.files == {}
+
+
+def test_logs_surfaces_a_download_in_progress(monkeypatch, capsys):
+    """The installer temp dir's size is the only progress signal there is."""
+    nodes = five_nodes(responses={
+        r"du -sh /tmp/rke2-install": ("126M\t/tmp/rke2-install.Xj12ab", ""),
+        r"journalctl": ("-- No entries --", ""),
+    })
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(FakeSlice(nodes=nodes)))
+
+    fleetctl.cmd_logs(fleetctl.Config(), _Args(node="cp-1"))
+    out = capsys.readouterr().out
+
+    assert "126M" in out
+    assert "not installed yet" in out  # no rke2 --version answer yet
+    # Only the node that was asked for.
+    assert "edge-1" not in out
+
+
+def test_logs_says_so_when_a_node_answers_nothing(monkeypatch, capsys):
+    """A node mid-install answers most of these with silence, not an error."""
+    nodes = five_nodes()
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(FakeSlice(nodes=nodes)))
+
+    fleetctl.cmd_logs(fleetctl.Config(), _Args(node="state-1"))
+    out = capsys.readouterr().out
+
+    assert "none -- not downloading" in out
+    assert "(no journal for rke2-agent yet)" in out
+
+
+def test_logs_lines_is_passed_through(monkeypatch):
+    nodes = five_nodes()
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(FakeSlice(nodes=nodes)))
+
+    fleetctl.cmd_logs(fleetctl.Config(), _Args(node="cp-1", lines=5))
+
+    cp1 = "\n".join(n for n in {x.name: x for x in nodes}["cp-1"].commands)
+    assert "journalctl -u rke2-server -n 5" in cp1
+    # kubelet's tail is capped, not scaled past the asked-for count.
+    assert f"tail -n 5 {fleetctl.KUBELET_LOG}" in cp1
+
+
+def test_logs_dies_without_a_slice(monkeypatch):
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(no_slice=True))
+    with pytest.raises(SystemExit):
+        fleetctl.cmd_logs(fleetctl.Config(), _Args())
+
+
+def test_every_logs_command_satisfies_the_fablib_prefix(monkeypatch):
+    """Each command `logs` sends has to start with something exec-able."""
+    nodes = five_nodes()
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(FakeSlice(nodes=nodes)))
+
+    fleetctl.cmd_logs(fleetctl.Config(), _Args())
+
+    for node in nodes:
+        for cmd in node.commands:
+            # Strip remote()'s appended sentinel back off.
+            fleetctl.check_executable_first(cmd.split("\nprintf")[0])
+
+
+
+# --------------------------------------------------------------------------- #
+# tunnel_command: one identity per hop, pasteable on either OS
+# --------------------------------------------------------------------------- #
+
+TUNNEL_ENV = {
+    "FABRIC_BASTION_USERNAME": "rf950880_0000480606",
+    "FABRIC_BASTION_KEY_LOCATION": "/keys/fabric-bastion-key",
+    "FABRIC_SLICE_PRIVATE_KEY_FILE": "/keys/slice_key",
+}
+CP1 = "2610:e0:a04c:fab2:f816:3eff:fe55:4136"
+EDGE1 = "2610:e0:a04c:fab2:f816:3eff:fe55:9999"
+
+
+def _tunnel(monkeypatch, platform="linux", **overrides):
+    """tunnel_command as it prints on `platform`.
+
+    The platform is pinned rather than inherited, because the nested quoting
+    level *has* to differ between the two: the POSIX hop runs through
+    `/bin/sh -c`, which strips `'`, and the Windows hop runs through cmd.exe,
+    which does not treat `'` as a quote character at all. So the same test run
+    on a different OS would otherwise assert the wrong thing.
+    """
+    for k, v in {**TUNNEL_ENV, **overrides}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("FABRIC_BASTION_HOST", raising=False)
+    monkeypatch.setattr(fleetctl.sys, "platform", platform)
+    return fleetctl.tunnel_command(fleetctl.Config(), CP1, EDGE1)
+
+
+def _ssh_lines(out):
+    return [l.strip() for l in out.splitlines() if l.strip().startswith("ssh ")]
+
+
+def _hop(line):
+    """The ProxyCommand's own command string, without the outer quotes."""
+    m = re.search(r'-o "ProxyCommand=(.*?)"', line)
+    assert m, f"no ProxyCommand in {line}"
+    return m.group(1)
+
+
+def test_tunnel_gives_each_hop_its_own_key(monkeypatch):
+    """The bastion hop must get the bastion key, the node the sliver key.
+
+    Regression: `-i <sliver> -J user@bastion` offered the sliver key to the
+    bastion, which denied it before the second hop was attempted.
+    """
+    for line in _ssh_lines(_tunnel(monkeypatch)):
+        # The outer ssh authenticates to the node with the sliver key...
+        assert line.startswith('ssh -i "/keys/slice_key" ')
+        # ...and the nested hop with the bastion key, and not the sliver key.
+        hop = _hop(line)
+        assert "/keys/fabric-bastion-key" in hop
+        assert "/keys/slice_key" not in hop
+        assert "rf950880_0000480606@bastion.fabric-testbed.net" in hop
+
+
+def test_tunnel_does_not_use_proxyjump(monkeypatch):
+    """`-J` cannot carry a per-hop identity, so it must not come back."""
+    assert " -J " not in _tunnel(monkeypatch)
+
+
+def test_tunnel_brackets_the_ipv6_hop_target(monkeypatch):
+    """Management addresses are IPv6; [%h]:%p keeps %p from eating a group."""
+    out = _tunnel(monkeypatch)
+    assert "-W [%h]:%p" in out
+    assert "-W %h:%p" not in out
+
+
+def test_tunnel_forwards_each_port_from_the_node_that_has_it(monkeypatch):
+    """6443/30080 are reached via cp-1; 30443 (ingest) only via edge-1."""
+    control, edge = _ssh_lines(_tunnel(monkeypatch))
+
+    assert "-L 6443:localhost:6443" in control
+    assert "-L 30080:localhost:30080" in control
+    assert control.endswith(f"ubuntu@{CP1}")
+
+    assert "-L 30443:localhost:30443" in edge
+    assert edge.endswith(f"ubuntu@{EDGE1}")
+
+
+def test_tunnel_has_no_line_continuations(monkeypatch):
+    """A trailing backslash truncates the command in PowerShell."""
+    for line in _tunnel(monkeypatch).splitlines():
+        assert not line.rstrip().endswith("\\")
+
+
+def test_tunnel_quotes_paths_containing_spaces(monkeypatch):
+    r"""A Windows home can be `C:\Users\First Last`, which must not word-split.
+
+    Checked by quoting rather than by absence of spaces, since the command
+    legitimately contains plenty of its own.
+    """
+    out = _tunnel(
+        monkeypatch,
+        FABRIC_SLICE_PRIVATE_KEY_FILE="C:/Users/First Last/.ssh/slice_key",
+        FABRIC_BASTION_KEY_LOCATION="C:/Users/First Last/.ssh/bastion_key",
+    )
+    for line in _ssh_lines(out):
+        assert '-i "C:/Users/First Last/.ssh/slice_key"' in line
+        assert "-i 'C:/Users/First Last/.ssh/bastion_key'" in _hop(line)
+
+
+def test_tunnel_does_not_single_quote_nested_args_on_windows(monkeypatch):
+    """Regression: cmd.exe passes `'` through, and both hops then fail.
+
+    Win32 OpenSSH runs the ProxyCommand through cmd.exe, which does not treat
+    `'` as a quote character -- so a single-quoted nested path arrived at the
+    inner ssh with the quotes still attached:
+
+        Warning: Identity file 'C:/.../fabric-bastion-key' not accessible
+        remote username contains invalid characters
+
+    Both messages name something other than quoting, which is why this is a
+    test and not a comment.
+    """
+    out = _tunnel(monkeypatch, platform="win32")
+    for line in _ssh_lines(out):
+        hop = _hop(line)
+        assert "'" not in hop, hop
+        assert "-i /keys/fabric-bastion-key" in hop
+        assert "rf950880_0000480606@bastion.fabric-testbed.net" in hop
+
+
+def test_tunnel_warns_instead_of_mangling_a_spaced_path_on_windows(monkeypatch):
+    """A nested arg cannot be quoted on Windows, so a space must be called out.
+
+    There is no spelling that survives both cmd.exe and the outer shell, so the
+    inline form is simply unusable here -- and silently emitting a path that
+    word-splits would reproduce the "not accessible" failure above with no clue
+    as to why. The ssh_config entries have no such limitation.
+    """
+    out = _tunnel(
+        monkeypatch,
+        platform="win32",
+        FABRIC_BASTION_KEY_LOCATION="C:/Users/First Last/.ssh/bastion_key",
+    )
+    assert "contains a space" in out
+    assert "ssh-config" in out
+
+
+def test_tunnel_nests_quotes_without_closing_the_proxycommand(monkeypatch):
+    """Inner args use '...' so they cannot terminate the outer "...".
+
+    cmd.exe ignores `'` as a quote character, which is why the outer level is
+    double-quoted and only the nested level is single-quoted.
+    """
+    for line in _ssh_lines(_tunnel(monkeypatch)):
+        assert line.count('"') == 4, line  # -i "...", -o "ProxyCommand=..."
+        assert '"' not in _hop(line)
+
+
+def test_tunnel_normalizes_windows_separators(monkeypatch):
+    r"""The same line may be pasted into PowerShell, Git Bash or WSL.
+
+    Win32 OpenSSH accepts forward slashes; a POSIX shell eats backslashes as
+    escapes, so a `C:\Users\...` path from the rc file would arrive mangled.
+    """
+    out = _tunnel(
+        monkeypatch,
+        FABRIC_SLICE_PRIVATE_KEY_FILE=r"C:\Users\Ryan\.ssh\slice_key",
+        FABRIC_BASTION_KEY_LOCATION=r"C:\Users\Ryan\.ssh\bastion_key",
+    )
+    assert "\\" not in out
+    assert '"C:/Users/Ryan/.ssh/slice_key"' in out
+    assert "'C:/Users/Ryan/.ssh/bastion_key'" in out
+
+
+def test_tunnel_expands_tilde_paths(monkeypatch):
+    """No shell expands `~` inside quotes, and the quotes are not optional."""
+    monkeypatch.setenv("HOME", "/home/ryan")
+    monkeypatch.setenv("USERPROFILE", "/home/ryan")
+    out = _tunnel(
+        monkeypatch,
+        FABRIC_SLICE_PRIVATE_KEY_FILE="~/.ssh/slice_key",
+        FABRIC_BASTION_KEY_LOCATION="~/.ssh/bastion_key",
+    )
+    assert "~" not in out
+    assert "/home/ryan/.ssh/slice_key" in out
+    assert "/home/ryan/.ssh/bastion_key" in out
+
+
+def test_tunnel_placeholders_are_quoted_when_the_env_is_empty(monkeypatch):
+    """Printable outside a loaded rc file -- and `<...>` must not redirect.
+
+    Unquoted, `<sliver-key>` is a redirection operator in every POSIX shell.
+    """
+    for k in TUNNEL_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("FABRIC_BASTION_HOST", raising=False)
+    monkeypatch.setattr(fleetctl.sys, "platform", "linux")
+
+    out = fleetctl.tunnel_command(fleetctl.Config(), CP1, EDGE1)
+    assert '"<sliver-key>"' in out
+    assert "'<bastion-key>'" in out
+    assert "'<bastion-user>@bastion.fabric-testbed.net'" in out
+    assert "-i  " not in out
+
+
+def test_tunnel_parses_as_posix_shell_words(monkeypatch):
+    """Model what bash/sh do to the pasted line, spaces in paths included.
+
+    shlex in POSIX mode is the same splitting `/bin/sh` applies -- to the line
+    the operator pastes, and again to the ProxyCommand, which ssh runs via
+    `/bin/sh -c` on Linux. So this pins the Linux behaviour of a command whose
+    end-to-end test can only be run on the machine that has the slice.
+    """
+    import shlex
+
+    out = _tunnel(
+        monkeypatch,
+        FABRIC_SLICE_PRIVATE_KEY_FILE="/home/ryan/my keys/slice_key",
+        FABRIC_BASTION_KEY_LOCATION="/home/ryan/my keys/bastion_key",
+    )
+    for line in _ssh_lines(out):
+        argv = shlex.split(line)
+        assert argv[0] == "ssh"
+        # The space survives as one argument rather than splitting in two.
+        assert argv[argv.index("-i") + 1] == "/home/ryan/my keys/slice_key"
+
+        proxy = argv[argv.index("-o") + 1]
+        assert proxy.startswith("ProxyCommand=")
+        hop = shlex.split(proxy[len("ProxyCommand="):])
+        assert hop[0] == "ssh"
+        assert hop[hop.index("-i") + 1] == "/home/ryan/my keys/bastion_key"
+        # [%h]:%p reaches ssh literally; the shell must not glob the brackets.
+        assert hop[hop.index("-W") + 1] == "[%h]:%p"
+        assert hop[-1] == "rf950880_0000480606@bastion.fabric-testbed.net"
+
+
+# --------------------------------------------------------------------------- #
+# verify_ssh_keys: both keys found at the stated path, and really keys
+#
+# These are the only tests in this file that run a subprocess. `ssh-keygen` is
+# local, offline and operates on a key in tmp_path -- no FABRIC call and no
+# network -- and it is the subject rather than a dependency: the question "is
+# this file a key OpenSSH can sign with" has no answer that does not ask
+# OpenSSH. Skipped where it is absent.
+# --------------------------------------------------------------------------- #
+
+ssh_keygen = shutil.which("ssh-keygen")
+needs_keygen = pytest.mark.skipif(ssh_keygen is None,
+                                  reason="ssh-keygen is not on PATH")
+
+
+def _keygen(path, passphrase=""):
+    """A real ed25519 keypair at `path`, returning its SHA256 fingerprint."""
+    subprocess.run(
+        [ssh_keygen, "-q", "-t", "ed25519", "-N", passphrase, "-C", "test",
+         "-f", str(path)],
+        check=True, capture_output=True, text=True,
+    )
+    shown = subprocess.run(
+        [ssh_keygen, "-l", "-f", f"{path}.pub"],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()
+    return shown[1]
+
+
+def _check(monkeypatch, path, env="FABRIC_SLICE_PRIVATE_KEY_FILE"):
+    if path is None:
+        monkeypatch.delenv(env, raising=False)
+    else:
+        monkeypatch.setenv(env, str(path))
+    return fleetctl.verify_private_key("sliver", env)
+
+
+def test_key_check_reports_an_unset_variable_by_name(monkeypatch):
+    check = _check(monkeypatch, None)
+    assert not check.usable and not check.found
+    assert "FABRIC_SLICE_PRIVATE_KEY_FILE is not set" in check.problems[0]
+
+
+def test_key_check_names_the_path_it_did_not_find(monkeypatch, tmp_path):
+    """The path is in the message because the path is what is usually wrong."""
+    missing = tmp_path / "nope" / "slice_key"
+    check = _check(monkeypatch, missing)
+    assert not check.usable and not check.found
+    assert str(missing) in check.problems[0]
+
+
+def test_key_check_rejects_a_directory(monkeypatch, tmp_path):
+    check = _check(monkeypatch, tmp_path)
+    assert not check.usable
+    assert "is a directory" in check.problems[0]
+
+
+def test_key_check_rejects_an_empty_file(monkeypatch, tmp_path):
+    empty = tmp_path / "slice_key"
+    empty.write_text("")
+    check = _check(monkeypatch, empty)
+    assert not check.usable and check.found
+    assert "is empty" in check.problems[0]
+
+
+@needs_keygen
+def test_key_check_verifies_a_real_key_and_fingerprints_it(monkeypatch, tmp_path):
+    """Found is not enough: the file has to parse as a private key.
+
+    The fingerprint is compared against `ssh-keygen -l`, so the digest this
+    computes in-process is pinned to OpenSSH's own rather than to itself.
+    """
+    key = tmp_path / "slice_key"
+    expected = _keygen(key)
+    check = _check(monkeypatch, key)
+    assert check.usable and check.found and check.verified
+    assert not check.encrypted
+    assert check.fingerprint == expected
+    assert check.problems == [] and check.notes == []
+
+
+@needs_keygen
+def test_key_check_rejects_the_public_half(monkeypatch, tmp_path):
+    """A `.pub` in the rc file authenticates nothing and fails much later."""
+    key = tmp_path / "slice_key"
+    _keygen(key)
+    check = _check(monkeypatch, tmp_path / "slice_key.pub")
+    assert not check.usable
+    assert "public" in check.problems[0]
+
+
+@needs_keygen
+def test_key_check_catches_the_crlf_mangling(monkeypatch, tmp_path):
+    """fablib writes keys in text mode, so on Windows they arrive CRLF.
+
+    OpenSSH then fails only at the moment it signs ("error in libcrypto"),
+    having already offered the public half -- so `ssh -v` says "Server accepts
+    key" and then "Permission denied", which reads like an unregistered key.
+    """
+    key = tmp_path / "slice_key"
+    _keygen(key)
+    key.write_bytes(key.read_bytes().replace(b"\n", b"\r\n"))
+    check = _check(monkeypatch, key)
+    assert not check.usable
+    assert any("CRLF" in note for note in check.notes)
+    assert "CRLF" in check.problems[0]
+
+
+@needs_keygen
+def test_key_check_does_not_hang_on_an_encrypted_key(monkeypatch, tmp_path):
+    """`-P ""` is what keeps this non-interactive.
+
+    Without it ssh-keygen prompts on the terminal and a provisioning run stops
+    dead with no output. An encrypted key is usable -- it is reported, with the
+    ssh-add line, rather than treated as corruption.
+    """
+    key = tmp_path / "slice_key"
+    _keygen(key, passphrase="correct horse")
+    check = _check(monkeypatch, key)
+    assert check.usable and check.verified and check.encrypted
+    assert any("ssh-add" in note for note in check.notes)
+
+
+@needs_keygen
+def test_key_check_notices_a_public_half_from_a_different_pair(monkeypatch,
+                                                              tmp_path):
+    """The injected public key and the offered private key must be one pair.
+
+    fablib injects FABRIC_SLICE_PUBLIC_KEY_FILE into every VM at slice
+    creation. If the halves are from different pairs, the slice is built around
+    a key nobody holds and every node says "Permission denied (publickey)".
+    """
+    key = tmp_path / "slice_key"
+    _keygen(key)
+    other = tmp_path / "other_key"
+    _keygen(other)
+    (tmp_path / "slice_key.pub").write_text((tmp_path / "other_key.pub").read_text())
+
+    check = _check(monkeypatch, key)
+    assert check.usable  # the private key itself is fine
+    assert any("does not match" in note for note in check.notes)
+
+
+def test_key_check_without_ssh_keygen_says_so(monkeypatch, tmp_path):
+    """Existence is still checked; the claim made is just narrower."""
+    key = tmp_path / "slice_key"
+    key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nnot really\n")
+    monkeypatch.setattr(fleetctl.shutil, "which", lambda _name: None)
+    check = _check(monkeypatch, key)
+    assert check.found and not check.verified
+    assert check.usable  # not a claim that it works -- a claim about what ran
+    assert any("existence only" in note for note in check.notes)
+
+
+def test_fingerprint_matches_openssh_for_a_known_public_line(tmp_path):
+    """SHA256 of the raw blob, base64, padding stripped -- OpenSSH's format."""
+    line = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGb9ECWmEzf8FbTH"
+            "HmM6xq1FGGYGXXmPGYt3oVgUHQBs test")
+    got = fleetctl.openssh_fingerprint(line)
+    assert got.startswith("SHA256:") and "=" not in got
+    if ssh_keygen:
+        pub = tmp_path / "k.pub"
+        pub.write_text(line + "\n")
+        shown = subprocess.run([ssh_keygen, "-l", "-f", str(pub)],
+                               check=True, capture_output=True, text=True)
+        assert shown.stdout.split()[1] == got
+
+
+def test_fingerprint_of_junk_is_empty():
+    assert fleetctl.openssh_fingerprint("") == ""
+    assert fleetctl.openssh_fingerprint("ssh-ed25519 not-base64!!") == ""
+
+
+@needs_keygen
+def test_verify_ssh_keys_is_fatal_when_one_of_the_two_is_broken(monkeypatch,
+                                                               tmp_path):
+    """Both hops need their own key, so one bad key stops the command."""
+    good = tmp_path / "slice_key"
+    _keygen(good)
+    monkeypatch.setenv("FABRIC_SLICE_PRIVATE_KEY_FILE", str(good))
+    monkeypatch.setenv("FABRIC_BASTION_KEY_LOCATION", str(tmp_path / "gone"))
+
+    with pytest.raises(SystemExit):
+        fleetctl.verify_ssh_keys()
+
+    # ...and the same state is merely reported when the caller can carry on.
+    checks = fleetctl.verify_ssh_keys(fatal=False)
+    assert [c.usable for c in checks] == [False, True]  # bastion, sliver
+
+
+@needs_keygen
+def test_verify_ssh_keys_names_how_to_replace_the_broken_one(monkeypatch,
+                                                            tmp_path, capsys):
+    """A bastion key cannot be generated locally, a sliver key can.
+
+    The two remedies are completely different, so the message has to be keyed
+    to which key failed rather than saying "fix your keys".
+    """
+    sliver = tmp_path / "slice_key"
+    _keygen(sliver)
+    monkeypatch.setenv("FABRIC_SLICE_PRIVATE_KEY_FILE", str(sliver))
+    monkeypatch.setenv("FABRIC_BASTION_KEY_LOCATION", str(tmp_path / "gone"))
+    with pytest.raises(SystemExit):
+        fleetctl.verify_ssh_keys()
+    err = capsys.readouterr().err
+    assert "fleetctl.py keys" in err
+    assert "ssh-keygen -t ed25519" not in err  # that is the sliver's remedy
+
+
+# --------------------------------------------------------------------------- #
+# ssh-config: the entries, and where they are written
+# --------------------------------------------------------------------------- #
+
+SSH_CFG_ENV = {
+    "FABRIC_BASTION_USERNAME": "rf950880_0000480606",
+    "FABRIC_BASTION_KEY_LOCATION": "/keys/fabric-bastion-key",
+    "FABRIC_SLICE_PRIVATE_KEY_FILE": "/keys/slice_key",
+}
+MGMT = {
+    "cp-1": "2610:e0:a04c:fab2:f816:3eff:fe55:4136",
+    "edge-1": "2610:e0:a04c:fab2:f816:3eff:fe55:9999",
+    "worker-1": "2610::3",
+    "worker-2": "2610::4",
+    "state-1": "2610::5",
+}
+
+
+@pytest.fixture
+def ssh_cfg(monkeypatch, tmp_path):
+    """Env for the renderer, with the config file redirected into tmp_path."""
+    for k, v in SSH_CFG_ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("FABRIC_BASTION_HOST", raising=False)
+    path = tmp_path / ".ssh" / "config"
+    monkeypatch.setenv("FLEETCTL_SSH_CONFIG", str(path))
+    return path
+
+
+def _block(mgmt=None):
+    return fleetctl.render_ssh_config_block(
+        fleetctl.Config(), MGMT if mgmt is None else mgmt
+    )
+
+
+def _host_blocks(text):
+    """{host alias: [option lines]} for an ssh_config body."""
+    blocks, current = {}, None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("host "):
+            current = stripped.split(None, 1)[1]
+            blocks[current] = []
+        elif current and stripped and not stripped.startswith("#"):
+            blocks[current].append(stripped)
+    return blocks
+
+
+def test_ssh_config_path_is_in_the_credential_bundle(monkeypatch, tmp_path):
+    """Beside the two keys it names, not in the operator's own ~/.ssh.
+
+    The bundle is the one tree that holds everything FABRIC-specific and is
+    kept out of the repository, so the whole set moves and is deleted together
+    -- and nothing this script writes lands in the config file the operator
+    keeps by hand for every other host they reach.
+    """
+    monkeypatch.delenv("FLEETCTL_SSH_CONFIG", raising=False)
+    monkeypatch.setenv("FABRIC_HOME", str(tmp_path / "fabric"))
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\Ryan")
+    monkeypatch.setenv("HOME", "/c/Users/elsewhere")
+    assert fleetctl.ssh_config_path() == tmp_path / "fabric" / ".ssh" / "config"
+
+
+def test_ssh_config_path_falls_back_to_rc_discovery(monkeypatch, tmp_path):
+    """FABRIC_HOME is exported by load_fabric_rc, which not every caller ran."""
+    monkeypatch.delenv("FLEETCTL_SSH_CONFIG", raising=False)
+    monkeypatch.delenv("FABRIC_HOME", raising=False)
+    bundle = tmp_path / "fabric"
+    monkeypatch.setattr(fleetctl, "find_fabric_rc",
+                        lambda: (bundle / ".fabric" / "fabric_rc", bundle))
+    assert fleetctl.ssh_config_path() == bundle / ".ssh" / "config"
+
+
+def test_ssh_config_path_refuses_to_guess_without_a_bundle(monkeypatch):
+    """Falling back to ~/.ssh/config silently is the one thing not to do."""
+    monkeypatch.delenv("FLEETCTL_SSH_CONFIG", raising=False)
+    monkeypatch.delenv("FABRIC_HOME", raising=False)
+    monkeypatch.setattr(fleetctl, "find_fabric_rc", lambda: (None, None))
+    with pytest.raises(SystemExit):
+        fleetctl.ssh_config_path()
+
+
+def test_ssh_config_path_is_overridable(ssh_cfg):
+    assert fleetctl.ssh_config_path() == ssh_cfg
+
+
+def test_known_hosts_sits_beside_the_config(ssh_cfg):
+    assert fleetctl.ssh_known_hosts_path() == ssh_cfg.parent / "known_hosts.fleetctl"
+
+
+def test_usage_carries_dash_F_because_ssh_does_not_read_the_bundle(ssh_cfg):
+    """One -F covers both hops: ssh propagates it to the ProxyJump child.
+
+    Verified against OpenSSH's own behaviour -- the jump hop is executed as
+    `ssh -F <path> ... -W '[%h]:%p' fleet-bastion` -- so the bastion's Host
+    block is found without a second flag.
+    """
+    lines = fleetctl.ssh_alias_usage(fleetctl.Config())
+    assert all(f'-F "{ssh_cfg.as_posix()}"' in line for line in lines)
+    assert any("-N fleet-cp-1" in line for line in lines)
+
+    # ...and the flag goes away once ~/.ssh/config Includes the file.
+    included = fleetctl.ssh_alias_usage(fleetctl.Config(), included=True)
+    assert all("-F" not in line for line in included)
+
+
+def test_include_block_points_at_the_bundles_config(ssh_cfg):
+    """`Include` is relative to ~/.ssh unless absolute; this one always is."""
+    text = fleetctl.render_include_block()
+    assert f"Include {ssh_cfg.as_posix()}" in text
+    assert text.startswith(fleetctl.SSH_CONFIG_BEGIN)
+
+
+def test_include_is_written_to_the_operators_own_config(monkeypatch, ssh_cfg,
+                                                        tmp_path):
+    """The only thing that ever touches ~/.ssh/config, and only when asked."""
+    own = tmp_path / "home" / ".ssh" / "config"
+    monkeypatch.setattr(fleetctl, "ssh_user_home", lambda: own.parent.parent)
+
+    fleetctl.add_ssh_config_include()
+
+    assert f"Include {ssh_cfg.as_posix()}" in own.read_text()
+    # The entries themselves stayed in the bundle.
+    assert "Host fleet-cp-1" not in own.read_text()
+
+
+def test_the_bundle_config_is_untouched_without_include(monkeypatch, ssh_cfg,
+                                                        tmp_path):
+    """Writing the entries must not write to ~/.ssh/config as a side effect."""
+    own = tmp_path / "home" / ".ssh" / "config"
+    monkeypatch.setattr(fleetctl, "ssh_user_home", lambda: own.parent.parent)
+
+    fleetctl.update_ssh_config(_block())
+
+    assert ssh_cfg.is_file()
+    assert not own.exists()
+
+
+def test_block_gives_each_hop_its_own_identity_file(ssh_cfg):
+    """The whole reason these entries exist rather than `ssh -i X -J ...`.
+
+    `-i` sets one identity for the entire invocation, so the sliver key gets
+    offered to the bastion and denied before the second hop is attempted.
+    """
+    blocks = _host_blocks(_block())
+    assert "IdentityFile /keys/fabric-bastion-key" in blocks["fleet-bastion"]
+    assert "IdentityFile /keys/slice_key" in blocks["fleet-cp-1"]
+    # ...and neither key appears in the other's block.
+    assert not any("slice_key" in l for l in blocks["fleet-bastion"])
+    assert not any("bastion-key" in l for l in blocks["fleet-cp-1"])
+
+
+def test_block_covers_every_node_and_the_bastion(ssh_cfg):
+    blocks = _host_blocks(_block())
+    assert set(blocks) == {"fleet-bastion"} | {f"fleet-{n}" for n in MGMT}
+    for name, addr in MGMT.items():
+        assert f"HostName {addr}" in blocks[f"fleet-{name}"]
+        assert "User ubuntu" in blocks[f"fleet-{name}"]
+        assert "ProxyJump fleet-bastion" in blocks[f"fleet-{name}"]
+
+
+def test_block_puts_each_forward_on_the_node_that_has_the_port(ssh_cfg):
+    """Same split as tunnel_command: 30443 is edge-1's, 6443/30080 are cp-1's."""
+    blocks = _host_blocks(_block())
+    assert "LocalForward 6443 localhost:6443" in blocks["fleet-cp-1"]
+    assert "LocalForward 30080 localhost:30080" in blocks["fleet-cp-1"]
+    assert "LocalForward 30443 localhost:30443" in blocks["fleet-edge-1"]
+    for name in ("worker-1", "worker-2", "state-1"):
+        assert not any(l.startswith("LocalForward")
+                       for l in blocks[f"fleet-{name}"])
+
+
+def test_block_does_not_use_a_proxycommand_at_all(ssh_cfg):
+    """ProxyJump names a Host block, so no command line is nested anywhere.
+
+    This is the point of the whole command: the quoting that breaks the inline
+    form on Windows has nowhere to happen here.
+    """
+    text = _block()
+    assert "ProxyCommand" not in text
+    assert "%h" not in text and "%p" not in text
+
+
+def test_block_keeps_the_slice_host_keys_out_of_the_users_known_hosts(ssh_cfg):
+    """A rebuilt slice reuses addresses with new host keys.
+
+    Against the default known_hosts that is REMOTE HOST IDENTIFICATION HAS
+    CHANGED -- a message about an attack, for an event that happens on every
+    `up`.
+    """
+    blocks = _host_blocks(_block())
+    for name in MGMT:
+        options = blocks[f"fleet-{name}"]
+        assert "StrictHostKeyChecking accept-new" in options
+        known = [l for l in options if l.startswith("UserKnownHostsFile")]
+        assert known and known[0].endswith("known_hosts.fleetctl")
+
+
+def test_block_writes_posix_paths_and_quotes_spaces(monkeypatch, ssh_cfg):
+    r"""ssh_config reads `\` as an escape, and splits an unquoted value on space.
+
+    Quoting is OpenSSH's own here -- one rule, no shell -- which is why a path
+    the inline command cannot express at all is expressible in this file.
+    """
+    monkeypatch.setenv("FABRIC_BASTION_KEY_LOCATION",
+                       r"C:\Users\First Last\.ssh\bk")
+    monkeypatch.setenv("FABRIC_SLICE_PRIVATE_KEY_FILE", r"C:\Users\Ryan\.ssh\sk")
+    text = _block()
+    assert "\\" not in text
+    assert 'IdentityFile "C:/Users/First Last/.ssh/bk"' in text
+    assert "IdentityFile C:/Users/Ryan/.ssh/sk" in text  # no needless quotes
+
+
+def test_block_refuses_to_write_a_half_filled_entry(monkeypatch, ssh_cfg):
+    """A blank IdentityFile makes ssh fail on *every* host, not just these.
+
+    ssh stops at a config line it cannot parse, naming a line number in a file
+    the operator did not write.
+    """
+    monkeypatch.delenv("FABRIC_BASTION_USERNAME")
+    with pytest.raises(SystemExit):
+        _block()
+
+
+def test_block_refuses_when_no_node_has_an_address_yet(ssh_cfg):
+    with pytest.raises(SystemExit):
+        _block(mgmt={})
+
+
+def test_block_is_deterministic(ssh_cfg):
+    """No timestamp: otherwise every run differs from the file and rewrites it."""
+    assert _block() == _block()
+
+
+def test_management_addresses_skips_a_node_that_has_none():
+    """A partly provisioned slice should still get entries for what is up."""
+    nodes = {n.name: FakeNode(n.name, mgmt="2610::9")
+             for n in fleetctl.Config().nodes}
+    nodes["state-1"].mgmt = None
+    found = fleetctl.management_addresses(nodes, fleetctl.Config())
+    assert "state-1" not in found
+    assert found["cp-1"] == "2610::9"
+
+
+# --- splicing into a file the operator keeps by hand ----------------------- #
+
+
+def test_splice_into_an_empty_file_is_just_the_block(ssh_cfg):
+    block = _block()
+    assert fleetctl.splice_ssh_config("", block) == block
+    assert fleetctl.splice_ssh_config("\n\n", block) == block
+
+
+def test_splice_prepends_so_an_earlier_host_star_cannot_win(ssh_cfg):
+    """ssh_config is first-value-wins, and `Host *` is a common global block.
+
+    Appending would let an earlier `Host *  IdentityFile ~/.ssh/id_rsa` override
+    the per-hop IdentityFile in these entries, and the symptom is "Permission
+    denied (publickey)" against a config that reads correctly.
+    """
+    existing = "Host *\n    IdentityFile ~/.ssh/id_rsa\n    User someone\n"
+    out = fleetctl.splice_ssh_config(existing, _block())
+    assert out.startswith(fleetctl.SSH_CONFIG_BEGIN)
+    assert out.endswith(existing)  # untouched, and now second
+
+
+def test_splice_replaces_an_existing_block_in_place(ssh_cfg):
+    """Rewritten where it sits, so a deliberate move of the block survives."""
+    head = "Host first\n    User a\n"
+    tail = "Host last\n    User b\n"
+    once = head + _block() + tail
+    twice = fleetctl.splice_ssh_config(once, _block(mgmt={"cp-1": "2610::42"}))
+
+    assert twice.startswith(head) and twice.endswith(tail)
+    assert twice.count(fleetctl.SSH_CONFIG_BEGIN) == 1
+    assert "2610::42" in twice
+    assert MGMT["cp-1"] not in twice  # the old addresses are gone
+    assert "fleet-edge-1" not in twice
+
+
+def test_splice_is_stable_across_repeated_runs(ssh_cfg):
+    """Re-running must not accumulate blank lines or duplicate blocks."""
+    existing = "Host other\n    User b\n"
+    first = fleetctl.splice_ssh_config(existing, _block())
+    assert fleetctl.splice_ssh_config(first, _block()) == first
+
+
+def test_splice_refuses_damaged_markers(ssh_cfg):
+    """Rather than guess which part of a hand-kept file is managed, stop."""
+    reversed_markers = (fleetctl.SSH_CONFIG_END + "\nHost x\n"
+                        + fleetctl.SSH_CONFIG_BEGIN + "\n")
+    with pytest.raises(SystemExit):
+        fleetctl.splice_ssh_config(reversed_markers, _block())
+    with pytest.raises(SystemExit):
+        fleetctl.splice_ssh_config(fleetctl.SSH_CONFIG_END + "\n", _block())
+
+
+# --- writing it ------------------------------------------------------------ #
+
+
+def test_update_ssh_config_creates_the_directory_and_the_file(ssh_cfg):
+    path, changed = fleetctl.update_ssh_config(_block())
+    assert changed and path == ssh_cfg and path.is_file()
+    assert "Host fleet-cp-1" in path.read_text()
+    if sys.platform != "win32":
+        # ssh refuses a config other accounts can write: "Bad owner or
+        # permissions", which stops every ssh on the machine.
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_update_ssh_config_reports_no_change_on_a_second_run(ssh_cfg):
+    fleetctl.update_ssh_config(_block())
+    _, changed = fleetctl.update_ssh_config(_block())
+    assert changed is False
+
+
+def test_update_ssh_config_backs_up_what_was_there(ssh_cfg):
+    """This is a file people keep by hand, so the first write leaves a copy."""
+    ssh_cfg.parent.mkdir(parents=True)
+    ssh_cfg.write_text("Host mine\n    User me\n")
+    fleetctl.update_ssh_config(_block())
+
+    backup = ssh_cfg.with_name(ssh_cfg.name + ".fleetctl.bak")
+    assert backup.read_text() == "Host mine\n    User me\n"
+    assert "Host mine" in ssh_cfg.read_text()  # and it survived in place too
+
+
+def test_update_ssh_config_takes_no_backup_when_nothing_changes(ssh_cfg):
+    fleetctl.update_ssh_config(_block())
+    backup = ssh_cfg.with_name(ssh_cfg.name + ".fleetctl.bak")
+    before = backup.read_text() if backup.is_file() else None
+    fleetctl.update_ssh_config(_block())
+    after = backup.read_text() if backup.is_file() else None
+    assert before == after
+
+
+def test_ensure_ssh_config_never_aborts_the_run(monkeypatch, ssh_cfg):
+    """A 30-minute `up` must not end because ~/.ssh is unwritable.
+
+    The entries are a convenience for a command that is also printed in full,
+    so the failure is reported and provisioning continues.
+    """
+    def boom(*_a, **_kw):
+        fleetctl.die("~/.ssh/config could not be written")
+
+    monkeypatch.setattr(fleetctl, "update_ssh_config", boom)
+    assert fleetctl.ensure_ssh_config(fleetctl.Config(), MGMT) is None
+
+
+def test_ensure_ssh_config_does_nothing_without_addresses(monkeypatch):
+    monkeypatch.setattr(
+        fleetctl, "render_ssh_config_block",
+        lambda *a, **k: pytest.fail("nothing to render without addresses"),
+    )
+    assert fleetctl.ensure_ssh_config(fleetctl.Config(), {}) is None
+
+
+# --- the subcommand -------------------------------------------------------- #
+
+
+class _SshArgs:
+    def __init__(self, dry_run=False, include=False):
+        self.dry_run = dry_run
+        self.include = include
+
+
+def _slice_with_mgmt():
+    return FakeSlice(nodes=[FakeNode(n.name, mgmt=MGMT[n.name])
+                            for n in fleetctl.Config().nodes])
+
+
+def test_cmd_ssh_config_writes_the_slices_addresses(monkeypatch, ssh_cfg):
+    monkeypatch.setattr(fleetctl, "verify_ssh_keys", lambda **_k: [])
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(_slice_with_mgmt()))
+
+    fleetctl.cmd_ssh_config(fleetctl.Config(), _SshArgs())
+
+    text = ssh_cfg.read_text()
+    assert f"HostName {MGMT['cp-1']}" in text
+    assert "Host fleet-state-1" in text
+
+
+def test_cmd_ssh_config_verifies_the_keys_before_writing(monkeypatch, ssh_cfg):
+    """Order matters: entries pointing at a key that does not work are worse
+    than no entries, because they look right."""
+    calls = []
+
+    def verify(**_k):
+        calls.append("verify")
+        raise SystemExit(1)
+
+    monkeypatch.setattr(fleetctl, "verify_ssh_keys", verify)
+    monkeypatch.setattr(
+        fleetctl, "connect",
+        lambda cfg: pytest.fail("the keys are checked before FABRIC is called"),
+    )
+    with pytest.raises(SystemExit):
+        fleetctl.cmd_ssh_config(fleetctl.Config(), _SshArgs())
+    assert calls == ["verify"]
+    assert not ssh_cfg.exists()
+
+
+def test_cmd_ssh_config_dry_run_writes_nothing(monkeypatch, ssh_cfg, capsys):
+    monkeypatch.setattr(fleetctl, "verify_ssh_keys", lambda **_k: [])
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(_slice_with_mgmt()))
+
+    fleetctl.cmd_ssh_config(fleetctl.Config(), _SshArgs(dry_run=True))
+
+    assert "Host fleet-cp-1" in capsys.readouterr().out
+    assert not ssh_cfg.exists()
+
+
+def test_cmd_ssh_config_without_a_slice_says_what_to_run(monkeypatch, ssh_cfg,
+                                                         capsys):
+    monkeypatch.setattr(fleetctl, "verify_ssh_keys", lambda **_k: [])
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(no_slice=True))
+    with pytest.raises(SystemExit):
+        fleetctl.cmd_ssh_config(fleetctl.Config(), _SshArgs())
+    assert "fleetctl.py up" in capsys.readouterr().err
+    assert not ssh_cfg.exists()
+
+
+def test_cmd_ssh_config_include_also_updates_the_users_own_config(
+        monkeypatch, ssh_cfg, tmp_path):
+    monkeypatch.setattr(fleetctl, "verify_ssh_keys", lambda **_k: [])
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(_slice_with_mgmt()))
+    own = tmp_path / "home" / ".ssh" / "config"
+    monkeypatch.setattr(fleetctl, "ssh_user_home", lambda: own.parent.parent)
+
+    fleetctl.cmd_ssh_config(fleetctl.Config(), _SshArgs(include=True))
+
+    assert "Host fleet-cp-1" in ssh_cfg.read_text()
+    assert f"Include {ssh_cfg.as_posix()}" in own.read_text()
+
+
+def test_cmd_ssh_config_leaves_the_users_config_alone_by_default(
+        monkeypatch, ssh_cfg, tmp_path):
+    monkeypatch.setattr(fleetctl, "verify_ssh_keys", lambda **_k: [])
+    monkeypatch.setattr(fleetctl, "connect",
+                        lambda cfg: FakeFablib(_slice_with_mgmt()))
+    own = tmp_path / "home" / ".ssh" / "config"
+    monkeypatch.setattr(fleetctl, "ssh_user_home", lambda: own.parent.parent)
+
+    fleetctl.cmd_ssh_config(fleetctl.Config(), _SshArgs())
+
+    assert not own.exists()
+
+
+def test_ssh_config_is_a_subcommand():
+    assert fleetctl.COMMANDS["ssh-config"] is fleetctl.cmd_ssh_config
+
+
+def _calls_in(function_name):
+    """Names of the plain function calls inside one top-level function."""
+    tree = ast.parse(FLEETCTL.read_text(encoding="utf-8"))
+    target = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == function_name)
+    return {n.func.id for n in ast.walk(target)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+
+
+@pytest.mark.parametrize("function", ["_provision", "cmd_tunnel"])
+def test_up_and_tunnel_refresh_the_ssh_config(function):
+    """Asserted statically because neither function is drivable offline.
+
+    The entries are keyed by management address, and those are reassigned every
+    time the slice is rebuilt -- so a config written once and never refreshed
+    points at the previous slice, and `ssh fleet-cp-1` hangs rather than saying
+    anything about an address. These two are the moments the current addresses
+    are known.
+    """
+    calls = _calls_in(function)
+    assert "ensure_ssh_config" in calls
+    assert "management_addresses" in calls

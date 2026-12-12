@@ -535,3 +535,309 @@ def test_every_documented_subcommand_has_a_case_arm():
     assert "verify" in documented and "k8s-apply" in documented  # self-check
     for name in sorted(documented):
         assert f"\n  {name})" in body or f"|{name})" in body, name
+
+
+# --------------------------------------- the kube-context preflight (no ID)
+#
+# THE INCIDENT. The `kind` overlay was applied to the live five-node FABRIC
+# cluster. `K8S_OVERLAY` defaults to `kind` (fc.sh:57) while `KUBECONFIG` can
+# point anywhere, and nothing in `fc.sh` noticed: the apply exited 0. The kind
+# overlay has no `placement.yaml`, so every `nodeSelector` was stripped server
+# side and `processor` scheduled onto the cp-1 control-plane node; its
+# `secretGenerator` minted a fresh kustomize-hashed `fleet-db-<hash>` Secret,
+# so the database roles' passwords diverged from the Secret the clients read
+# and every client got `FATAL: password authentication failed for user
+# "fleet_writer"`. 22 hours of outage, 119k messages backed up in JetStream.
+# `fc.sh`'s `assert_kube_context` is the layer that was missing.
+#
+# THESE TESTS DRIVE THE FUNCTION, NOT THE ARM, and that is not laziness. The
+# `k8s-apply` arm reaches `k delete job migrate`, which would hit whatever
+# cluster the developer's kubeconfig happens to point at — the same constraint
+# `required_keys_at()` above is written around. So the behavioural tests source
+# `fc.sh` and call `assert_kube_context` directly, and the arm's wiring is
+# checked by TEXT parsing instead (`test_the_apply_arm_calls_the_guard_before_
+# it_mutates_anything`). Those are the two halves: the function behaves, and
+# the arm calls it in the one position where behaving helps.
+#
+# WHY A BASH FUNCTION IS A SUFFICIENT STUB. `run()` restricts PATH to
+# /usr/bin:/bin, where the real `kubectl` is not reachable. A function named
+# `kubectl` defined in the snippet covers both uses in the implementation:
+# bash's `command -v` finds functions, not just PATH executables, so the
+# precondition check is satisfied; and the function shadows the
+# `kubectl config current-context` call. Nothing here reaches a cluster, a
+# kubeconfig, or the real binary.
+
+
+# The override's name, as an operator reads it out of the refusal message. The
+# message is the ONLY place that name appears in any output, so it is pinned.
+FOREIGN_CONTEXT_OVERRIDE = "FC_ALLOW_FOREIGN_CONTEXT"
+
+# A context no kind cluster would ever be called. Docker Desktop's is the
+# realistic version of this mistake: it is frequently the current context on a
+# developer machine that also has a kind cluster.
+FOREIGN_CTX = "docker-desktop"
+
+
+def kube_context(snippet: str, ctx: str = FOREIGN_CTX, **env):
+    """Run `snippet` with `kubectl` stubbed to report `ctx` as the context."""
+    return run(f"kubectl() {{ echo {ctx}; }}\n{snippet}", **env)
+
+
+# The snippet every refusal test runs. A BARE call, deliberately, followed by a
+# marker echo.
+#
+# Not `if assert_kube_context kind; then echo UNEXPECTED-PASS; fi`: an `if`
+# whose condition is false is itself a SUCCESS, so the shell exits 0 and
+# `returncode != 0` passes for no reason -- the first draft of these tests did
+# exactly that and four of them failed while the guard was working correctly.
+# A bare call under `set -euo pipefail` propagates the function's own non-zero
+# status and aborts before the marker, so the return code is the function's and
+# the marker's absence is independent confirmation.
+REFUSAL_SNIPPET = "assert_kube_context kind\necho UNEXPECTED-PASS"
+
+
+def test_a_foreign_context_is_refused_and_the_message_is_actionable():
+    """The guard, and the wording that is the whole value of it.
+
+    Pinned the same way `test_the_error_phrase_is_pinned` pins
+    `assert_env_keys`'s phrase, and for a stronger reason: this message is the
+    only artifact an operator sees at the moment they are about to deploy the
+    wrong overlay to the wrong cluster. It has to name the context it found,
+    the overlay it refused, and the way forward for BOTH destinations — kind
+    (switch context) and FABRIC (`deploy/fabric/fleetctl.py up --only app`,
+    which fills the overlay's address placeholders from the live slice).
+
+    `FC_ALLOW_FOREIGN_CONTEXT` is asserted because the message is the only
+    place the override's name appears in any output. A rename that updates the
+    `[[ ... ]]` comparison and misses the message leaves a dead variable name
+    in the one place someone will copy it from, and the copy fails silently —
+    an unrecognised environment variable is not an error.
+
+    The `password authentication failed` text is asserted because it is the
+    incident's consequence, not decoration. A tidy-up that shortens this to
+    "wrong context" is a regression: the number that makes an operator stop and
+    check is 22 hours, and the symptom is what lets someone who is CURRENTLY
+    seeing that error find this guard.
+    """
+    done = kube_context(REFUSAL_SNIPPET)
+    assert done.returncode != 0, done.stdout
+    assert "UNEXPECTED-PASS" not in done.stdout
+    err = done.stderr
+    # The context it found and the overlay it refused.
+    assert FOREIGN_CTX in err
+    assert "kind" in err
+    # Both remedies, by the exact command an operator would paste.
+    assert "kubectl config use-context" in err
+    assert "deploy/fabric/fleetctl.py up --only app" in err
+    # The override's name, which appears nowhere else in any output.
+    assert FOREIGN_CONTEXT_OVERRIDE in err
+    # The incident's consequence, not a generic complaint.
+    assert "password authentication failed" in err
+
+
+def test_a_kind_context_is_accepted_and_says_nothing():
+    """Success is silent, and the silence is asserted rather than assumed.
+
+    `fc.sh`'s own comment on `assert_kube_context` gives the reason, the same
+    one `assert_env_keys` carries: `k8s-apply` is already chatty, and a guard
+    that prints when nothing is wrong trains people to stop reading its
+    output — at which point the refusal above goes unread too. So a future
+    "let's confirm the context we're using" line added here is a regression in
+    the thing that makes the refusal legible, and this test is what says so.
+    """
+    done = kube_context("assert_kube_context kind", ctx="kind-fleet")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == ""
+    assert done.stderr == ""
+
+
+def test_the_escape_hatch_works_and_is_loud_about_it():
+    """The override must work AND must not be quiet. The second half is the test.
+
+    It exists because a RENAMED kind context must not be a dead end — someone
+    who created their cluster outside `./fc.sh k8s-up` would otherwise have no
+    way through. But the failure mode of an override is that it is exported
+    once in a shell profile and never seen again, after which the guard is
+    gone and nobody knows. So the warning naming the context is the contract,
+    not a nicety: this test would pass on a silent `return 0` if it only
+    checked the return code, which is exactly why it checks the output.
+    """
+    done = kube_context(
+        "assert_kube_context kind", **{FOREIGN_CONTEXT_OVERRIDE: "1"}
+    )
+    assert done.returncode == 0, done.stderr
+    assert FOREIGN_CONTEXT_OVERRIDE in done.stderr
+    assert FOREIGN_CTX in done.stderr, (
+        "the override must name the context it is proceeding against"
+    )
+
+
+@pytest.mark.parametrize("value", ["0", "true", "yes", ""])
+def test_a_non_one_override_value_does_not_open_the_hatch(value):
+    """The comparison is `== "1"` exactly, and `0` must not mean "allow".
+
+    This pins the implementation against a plausible future "improvement" to
+    `[[ -n "${FC_ALLOW_FOREIGN_CONTEXT:-}" ]]`, under which
+    `FC_ALLOW_FOREIGN_CONTEXT=0` would disable the guard. That is the worst
+    available reading of that value: someone setting `0` is explicitly asking
+    for the guard, and would get the FABRIC incident instead. `true` and `yes`
+    are included because they are what a human types when they have not read
+    the message; refusing them is correct — the message states `=1` verbatim —
+    but it must be a deliberate refusal rather than an accident.
+    """
+    done = kube_context(
+        REFUSAL_SNIPPET, **{FOREIGN_CONTEXT_OVERRIDE: value}
+    )
+    assert done.returncode != 0, f"{value!r} opened the hatch"
+    assert "UNEXPECTED-PASS" not in done.stdout
+
+
+def test_no_current_context_is_refused_with_its_own_message():
+    """An unset context is a distinct failure and reads as one.
+
+    `kubectl config current-context` exits 1 when nothing is selected, which
+    `assert_kube_context` absorbs with `|| true` — without it, `set -euo
+    pipefail` would abort the script before any message printed. The branch
+    then has to say something different from the wrong-context refusal,
+    because the remedy is different: there is no context to switch away from,
+    only one to choose. Asserted on text unique to this branch so it cannot be
+    satisfied by the refusal above.
+    """
+    done = run(f"kubectl() {{ return 1; }}\n{REFUSAL_SNIPPET}")
+    assert done.returncode != 0, done.stdout
+    assert "UNEXPECTED-PASS" not in done.stdout
+    assert "No current kubectl context is set" in done.stderr
+    assert "kubectl config get-contexts" in done.stderr
+    # Unique to this branch: it must NOT be the wrong-context refusal.
+    assert "Refusing to apply" not in done.stderr
+
+
+def test_a_non_kind_overlay_is_not_checked_at_all():
+    """The fabric path is unguarded here on purpose, and never calls kubectl.
+
+    The `k8s-apply` arm already exits 2 for the fabric overlay at
+    fc.sh:979-994, with a message about `deploy/fabric/fleetctl.py`. So
+    `assert_kube_context` returns 0 for any overlay that is not `kind` before
+    it looks at anything — which is what keeps the fabric refusal the single
+    explanation for that path rather than two guards arguing. A future third
+    overlay is also unguarded, deliberately: it has no known context-naming
+    convention, and inventing one would mean refusing correct applies.
+
+    The stub shouts if it is reached, because "returned 0" alone cannot
+    distinguish an early return from a check that ran and happened to pass.
+    """
+    done = run(
+        'kubectl() { echo "STUB-WAS-CALLED" >&2; echo kind-fleet; }\n'
+        "assert_kube_context fabric"
+    )
+    assert done.returncode == 0, done.stderr
+    assert "STUB-WAS-CALLED" not in done.stderr, (
+        "assert_kube_context consulted kubectl for a non-kind overlay"
+    )
+    assert done.stdout == ""
+    assert done.stderr == ""
+
+
+def apply_arm() -> str:
+    """The text of the `k8s-apply` case arm, and nothing after it.
+
+    Sliced from the arm's own label to the NEXT `  k8s-*)` label so that a
+    later arm cannot satisfy an ordering search by accident — `k8s-diff`
+    follows immediately, and an unsliced search over the whole file would
+    happily find `assert_kube_context` in the function definition hundreds of
+    lines above and conclude the arm was wired.
+
+    Text, never execution: running this arm reaches `k delete job migrate`.
+    """
+    source = FC_SH.read_text(encoding="utf-8")
+    start = source.index("\n  k8s-apply)")
+    match = re.search(r"\n  k8s-[a-z-]+\)", source[start + len("\n  k8s-apply)"):])
+    assert match, "no arm follows k8s-apply; the slice would run to EOF"
+    return source[start:start + len("\n  k8s-apply)") + match.start()]
+
+
+def test_the_apply_arm_calls_the_guard_before_it_mutates_anything():
+    """ORDERING is the invariant, not merely the call's presence.
+
+    A guard that runs AFTER `k delete job migrate` has already destroyed the
+    migrate Job on the wrong cluster — which is the exact shape of the
+    incident it was written for, and would leave the operator worse off than
+    with no guard at all, because the refusal arrives after the damage.
+
+    Nothing else in this suite would notice such a reorder. Every behavioural
+    test in this section calls `assert_kube_context` directly, so all of them
+    stay green while the arm invokes it in the wrong place. This text parse is
+    the only coverage of the position, and the position is the whole point.
+
+    The three relative orderings asserted, in the arm's order:
+      1. after the `K8S_OVERLAY == "fabric"` refusal, so the fabric path keeps
+         its own message and never reaches a kind-specific check;
+      2. before the `assert_env_keys` call for `secret.env`, because a
+         complete `secret.env` is irrelevant if the cluster is the wrong one;
+      3. before `k delete job migrate`, the arm's first mutating command.
+    """
+    arm = apply_arm()
+
+    def command(pattern: str, what: str) -> int:
+        """Index of a real COMMAND line matching `pattern`, not a comment.
+
+        Anchored to the start of a line with `^\\s*` and `re.M`, because the
+        arm's own comments quote every one of these strings. The first draft
+        used plain `str.index` and found "BEFORE `k delete job migrate` below"
+        inside the comment ABOVE the guard — which made the ordering assertion
+        compare two comment positions and fail while the wiring was correct.
+        A comment line begins with `#`, so the anchor excludes it.
+        """
+        match = re.search(rf"^\s*{pattern}", arm, re.M)
+        assert match, f"the k8s-apply arm has no {what}"
+        return match.start()
+
+    call = command(
+        r'if ! assert_kube_context "\$K8S_OVERLAY"', "call to assert_kube_context"
+    )
+    fabric_refusal = command(
+        r'if \[\[ "\$K8S_OVERLAY" == "fabric" \]\]', "fabric refusal"
+    )
+    secret_env_guard = command(
+        r"if ! assert_env_keys ", "assert_env_keys call for secret.env"
+    )
+    first_mutation = command(
+        r"k delete job migrate", "`k delete job migrate`"
+    )
+
+    assert fabric_refusal < call, (
+        "the context guard runs before the fabric refusal, so the fabric "
+        "overlay would hit a kind-specific check instead of its own message"
+    )
+    assert call < secret_env_guard, (
+        "the secret.env guard runs first, so a wrong cluster is reported as a "
+        "file-contents problem"
+    )
+    assert call < first_mutation, (
+        "the context guard runs AFTER `k delete job migrate` -- by the time it "
+        "refuses, the migrate Job is already deleted on the wrong cluster"
+    )
+
+
+def test_the_guard_is_defined_above_the_bash_source_return():
+    """The self-check that stops this whole section passing vacuously.
+
+    `fc.sh` returns 0 early when sourced rather than executed, so that these
+    tests can drive its helpers with no stack running. Anything defined BELOW
+    that `return 0` does not exist in a sourced shell. If `assert_kube_context`
+    were moved down — into the dispatch region, say, next to the arm that uses
+    it — every snippet in this section would fail with `assert_kube_context:
+    command not found`, which under `set -euo pipefail` is a non-zero exit:
+    i.e. the refusal tests would still PASS, for entirely the wrong reason.
+
+    So the position is asserted directly, and a failure here is one line of
+    diagnosis instead of six confused ones.
+    """
+    source = FC_SH.read_text(encoding="utf-8")
+    definition = source.index("assert_kube_context() {")
+    source_guard = source.index('if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then')
+    assert definition < source_guard, (
+        "assert_kube_context is defined below the BASH_SOURCE early return, "
+        "so sourcing fc.sh no longer defines it and every behavioural test in "
+        "this section is passing because the command does not exist"
+    )

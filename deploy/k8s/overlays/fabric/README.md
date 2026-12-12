@@ -23,7 +23,7 @@ Parent: [`deploy/k8s/overlays/README.md`](../README.md)
 
 | File | What it is |
 |---|---|
-| `kustomization.yaml` | The overlay: the base, five `IMAGE_TAG` placeholders, two patch files, and three storage-class patches |
+| `kustomization.yaml` | The overlay: the base, five `IMAGE_TAG` placeholders, two patch files, and **four** storage-class patches — one each for NATS's volume claim template, TimescaleDB's volume claim template, the `pg-backup` claim, and the `prometheus-data` claim |
 | `placement.yaml` | Pins every workload to a tier-labelled node |
 | `site.yaml` | Substitutes the slice's real addresses into the certificate and the network policy |
 | `ingress-nginx-nodeport.yaml` | Reconfigures the ingress controller RKE2 ships, from host ports to a NodePort |
@@ -110,16 +110,41 @@ either.
 `fleetctl.py` generates the passwords and creates the Secret directly, so they
 never touch disk.
 
+The Secret needs **six** keys: two plain settings, and four separate passwords.
+Every one of them is required by something.
+
+| Key | What it is |
+|---|---|
+| `POSTGRES_USER` | Fixed value `fleet`. Not a secret |
+| `POSTGRES_DB` | Fixed value `fleet`. Not a secret |
+| `POSTGRES_PASSWORD` | The `fleet` superuser, which owns the tables |
+| `FLEET_WRITER_PASSWORD` | The `fleet_writer` role — the stream processor |
+| `FLEET_API_PASSWORD` | The `fleet_api` role — the read API |
+| `GRAFANA_RO_PASSWORD` | The `grafana_ro` role — the Grafana datasource |
+
+**Do not leave any of the four passwords out.** The database migration gives
+each role its password from the key of that name, and the application manifests
+require those keys. A Secret with only the `POSTGRES_*` keys will leave
+fleet-api pods stuck in `CreateContainerConfigError` and the migration Job
+failing. See the [Gotchas](#gotchas) table.
+
 If you want the manifests reproducible from the repository alone — which is the
 goal for this environment — use sealed secrets instead:
 
 ```bash
 kubectl create secret generic fleet-db --dry-run=client -o yaml \
   --from-literal=POSTGRES_USER=fleet \
-  --from-literal=POSTGRES_PASSWORD="$(openssl rand -base64 24)" \
   --from-literal=POSTGRES_DB=fleet \
+  --from-literal=POSTGRES_PASSWORD="$(openssl rand -base64 24)" \
+  --from-literal=FLEET_WRITER_PASSWORD="$(openssl rand -base64 24)" \
+  --from-literal=FLEET_API_PASSWORD="$(openssl rand -base64 24)" \
+  --from-literal=GRAFANA_RO_PASSWORD="$(openssl rand -base64 24)" \
 | kubeseal --format yaml --namespace fleet > fleet-db-sealed.yaml
 ```
+
+Each password gets its own `openssl rand` call on purpose: the four must be
+different values, or the least-privilege roles end up sharing the superuser's
+credential and the separation is pointless.
 
 Then uncomment the `fleet-db-sealed.yaml` entry in `kustomization.yaml`.
 
@@ -127,7 +152,7 @@ A sealed secret is encrypted to **this cluster's own key**, so unlike
 `secret.env` it is safe to commit — which is the whole point here, since FABRIC
 is the environment that has to be reproducible from the repository alone.
 
-**Generate a fresh password.** Do not reuse `.env`'s `devpassword`.
+**Generate fresh passwords.** Do not reuse `.env`'s `devpassword`.
 
 ---
 
@@ -191,6 +216,29 @@ ingress controller RKE2 already ships — from host ports 80 and 443 to NodePort
 That file targets `kube-system`, so it **cannot live inside this namespaced
 overlay** and is applied separately.
 
+### This only works on RKE2 v1.36
+
+RKE2 is Rancher's Kubernetes distribution, and it ships its own ingress
+controller. By default that controller is **traefik**, not ingress-nginx. This
+project's one web route and the port mapping above are both written for
+ingress-nginx, so `fleetctl.py` asks the RKE2 server to install ingress-nginx
+instead. That request is only accepted on RKE2 **v1.36.x**.
+
+The version is therefore pinned to `v1.36.7+rke2r1`, in
+`deploy/fabric/fleetctl.py`. RKE2 v1.37 removed the option entirely, and it
+does not degrade gracefully: on v1.37 or newer the server treats the request as
+a fatal error and refuses to start, so you end up with **no cluster at all**,
+not merely a cluster without an ingress.
+
+So the pin and this file are a matched pair. If anyone ever raises that
+version, `ingress-nginx-nodeport.yaml` has to be rewritten for traefik in the
+same change — and the local `kind` environment, which installs ingress-nginx,
+would have to move too, or the two environments stop running the same
+manifests. Keeping them identical is the reason this overlay exists.
+
+The flag that overrides the pin is `up --rke2-version`, documented in
+[`deploy/fabric/README.md`](../../../fabric/README.md).
+
 ---
 
 ## Why `fc.sh k8s-apply` refuses here
@@ -205,6 +253,79 @@ python deploy/fabric/fleetctl.py up --only app    # the supported path
 
 The **read-only** commands work fine against FABRIC with `KUBECONFIG` set:
 `k8s-status`, `k8s-verify`, `k8s-psql`, `k8s-logs`, `k8s-scale`.
+
+### And the mirror image: it also refuses the *kind* overlay against FABRIC
+
+The refusal above is the easy direction. There is a second one, and it is the
+one that actually hurt, because it used to **succeed**.
+
+`./fc.sh k8s-apply` now reads your current kubectl context before it touches
+anything. With `K8S_OVERLAY` at its default of `kind`, a context whose name does
+not begin with `kind-` is refused, with **exit code 2**, before any change is
+made to any cluster.
+
+#### Why this exists
+
+The kind overlay was once applied to the live five-node FABRIC cluster.
+`K8S_OVERLAY` defaults to `kind`, while `KUBECONFIG` can point anywhere — and
+on that day it pointed at FABRIC.
+
+**The apply succeeded and exited 0.** That is what made it expensive. Nothing
+warned anybody. Three things then went wrong at once:
+
+1. The kind overlay has no `placement.yaml`, so every `nodeSelector` was
+   stripped and the workloads scattered. The stream processor landed on the
+   control-plane node. Ingest moved off the edge tier — off the only node whose
+   address is in the server certificate.
+2. The kind overlay generates its own database Secret, so the database roles'
+   passwords no longer matched the Secret the clients were reading. The pods
+   logged `FATAL: password authentication failed for user "fleet_writer"`.
+3. The pipeline was down for **22 hours**, with **119,000 messages** backed up
+   in the NATS JetStream buffer. NATS JetStream is the message buffer that sits
+   between ingest and the stream processor.
+
+#### What you see now
+
+The refusal names the context it found, and gives you both ways forward:
+
+```bash
+# if you meant the local kind cluster
+kubectl config get-contexts
+kubectl config use-context kind-fleet
+
+# if you meant FABRIC
+python deploy/fabric/fleetctl.py up --only app
+```
+
+#### The escape hatch, and what it is not for
+
+```bash
+FC_ALLOW_FOREIGN_CONTEXT=1 ./fc.sh k8s-apply
+```
+
+This exists for one situation: a **genuine kind cluster whose context was
+renamed**, so that a rename is not a dead end.
+
+**It is not a way to overrule the check.** It still prints a warning naming the
+context it is proceeding against, so the override shows up in your output rather
+than hiding in your shell profile. Only the exact value `1` works — `true`,
+`yes` and `0` all leave the guard in place.
+
+#### One honest limitation
+
+The check reads the context **name**, not the cluster. Two consequences, both
+worth knowing:
+
+- It also refuses any *other* non-kind cluster — a managed cluster, a remote dev
+  cluster. **That is intended.** The kind overlay's generated Secret and its
+  missing `placement.yaml` are wrong for every cluster that is not the local
+  kind one, not only for FABRIC.
+- It cannot tell a renamed kind cluster from a production one. That is exactly
+  why the override exists, and exactly why the override warns.
+
+This behaviour is covered by tests in `tests/unit/test_fc_sh.py`, including the
+refusal, the silence on success, the override, and the guard's position in the
+`k8s-apply` sequence — so it is checked rather than folklore.
 
 ---
 
@@ -309,12 +430,16 @@ kubectl -n fleet delete pod nats-0
 | Every device handshake fails hostname verification | `EDGE1_ADDR` is unfilled, or a name was added to the base certificate and not to `site.yaml` | The lists are replaced, not merged |
 | Simulators cannot reach ingest | `NODE_CIDR` is unfilled; the node-network hop needs an `ipBlock` | Fill it from the live slice |
 | Pods stay `Pending` with no other symptom | A node is missing its tier label | `kubectl get nodes -L tier` |
-| A volume claim stays `Pending` | The `local-path` storage-class patch did not apply | All three claims need it |
+| A volume claim stays `Pending` | The `local-path` storage-class patch did not apply | All four claims need it: NATS's volume claim template, TimescaleDB's volume claim template, `pg-backup` and `prometheus-data` |
+| The Prometheus pod never starts. It sits in `Pending`, and `kubectl -n fleet describe pod -l app.kubernetes.io/name=prometheus` ends with `0/5 nodes are available: pod has unbound immediate PersistentVolumeClaims` | Prometheus stores its data in a PersistentVolumeClaim named `prometheus-data`, declared in [`deploy/k8s/base/monitoring.yaml`](../../base/monitoring.yaml). That claim does not name a storage class itself, and it was added after this overlay's list of storage-class patches was written, so for a while it had no patch here. On `kind` the same manifest works, because `kind` ships a default storage class that quietly binds any claim that does not ask for one. So this can only ever appear on FABRIC — the one place it is hardest to notice | Already fixed: `kustomization.yaml` now patches `prometheus-data` to `local-path` as well. The general rule is that **any new claim added anywhere under `deploy/k8s/base/` needs its own storage-class patch in this overlay**, or that workload will be `Pending` on FABRIC and nowhere else. `tests/unit/test_data_tier_placement.py` now checks this for you, so you will see a failing test rather than a stuck cluster |
 | `./fc.sh k8s-apply` refuses | Deliberate — it cannot fill the placeholders | `fleetctl.py up --only app` |
+| `./fc.sh k8s-apply` exits 2 with `Refusing to apply the 'kind' overlay to context '<something>'` | Deliberate, and the mirror of the row above. `K8S_OVERLAY` defaults to `kind` while `KUBECONFIG` points at a non-kind cluster, so you were about to apply the laptop overlay to a real one. This used to succeed silently and cost 22 hours | For FABRIC: `python deploy/fabric/fleetctl.py up --only app`. For kind: `kubectl config use-context kind-fleet`. For a renamed kind cluster only: `FC_ALLOW_FOREIGN_CONTEXT=1 ./fc.sh k8s-apply`. See [the mirror image](#and-the-mirror-image-it-also-refuses-the-kind-overlay-against-fabric) |
 | `Identity file '...' not accessible` on Windows | `cmd.exe` passed the quotes through | Use `fleetctl.py tunnel` or `ssh-config` |
 | `Permission denied (publickey...)` before the second hop | The sliver key was offered to the bastion | One `-i` per hop |
 | The inner `ssh` complains about a port | An IPv6 management address without `[%h]` | Add the brackets |
 | A fork pulls from the wrong organisation | The registry path is hardcoded in the manifests | Edit all five base manifests and both overlays |
+| There is no cluster to apply anything to: the RKE2 server restart-loops, logging `level=fatal msg="ingress-nginx is no longer supported as a standalone ingress controller..."` | The RKE2 version is above v1.36, so the ingress-nginx request `ingress-nginx-nodeport.yaml` depends on is now fatal rather than honoured | Pin RKE2 to `v1.36.7+rke2r1`; see [This only works on RKE2 v1.36](#this-only-works-on-rke2-v136) |
+| `couldn't find key FLEET_API_PASSWORD in Secret fleet/fleet-db-<hash>`, preceded by a line reading `generated the fleet-db secret with 3 password(s)` that looked like success. fleet-api pods sit in `CreateContainerConfigError`; the migration Job fails | The Secret this overlay consumes was short a role password. `fleetctl.py` generates it rather than reading a file, so the `secret.env` completeness check never runs on FABRIC | Already fixed — four passwords are generated. On an older cluster re-run `fleetctl.py up --only app`, which completes an existing Secret without touching the superuser password |
 
 ---
 

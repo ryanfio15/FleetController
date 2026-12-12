@@ -55,6 +55,11 @@ patches:
   # the two lines: a cluster where someone has changed the default would
   # otherwise put the database on whatever that new default is, and local-path's
   # node affinity is exactly what pins the data tier to state-1.
+  #
+  # There are FOUR claims below, not three. The fourth (prometheus-data) was
+  # added later; see the block above it for why it was missing and for the
+  # invariant that applies to any claim added after it. If you are counting
+  # patches against claims, count four.
   - target:
       kind: StatefulSet
       name: nats
@@ -72,6 +77,80 @@ patches:
   - target:
       kind: PersistentVolumeClaim
       name: pg-backup
+    patch: |
+      - op: add
+        path: /spec/storageClassName
+        value: local-path
+  # prometheus-data. Declared in deploy/k8s/base/monitoring.yaml (the PVC is at
+  # roughly lines 118-130, 8Gi ReadWriteOnce, no storageClassName of its own).
+  #
+  # WHY IT WAS MISSING: it is the newest of the four claims. monitoring.yaml
+  # arrived in the current review wave, long after this overlay's patch list was
+  # written, so it never got the patch the other three have. Nothing warned
+  # about it — kustomize does not complain about a claim with no patch, and the
+  # base builds and applies fine.
+  #
+  # SYMPTOM ON FABRIC, verbatim from `kubectl describe pod` on the Prometheus
+  # pod, which stays Pending indefinitely:
+  #
+  #   0/5 nodes are available: pod has unbound immediate PersistentVolumeClaims
+  #
+  # This breaks on FABRIC ONLY, which is where it is hardest to see. On `kind`
+  # the identical base manifest is fine: kind ships its own default
+  # StorageClass (rancher.io/local-path, marked default) and binds the claim
+  # without being told to, so `./fc.sh k8s-up && ./fc.sh k8s-verify` passes
+  # green and gives no hint that FABRIC will not. RKE2 ships NO storage
+  # provisioner of its own — local-path is installed separately by the
+  # bring-up; see the LOCAL_PATH_VERSION note at fc.sh:51-54 — and on a cluster
+  # where someone has changed the default StorageClass the claim would bind
+  # somewhere other than local-path. Naming it explicitly is the fix, exactly
+  # as for the three claims above.
+  #
+  # INVARIANT, and its blast radius: EVERY PersistentVolumeClaim and EVERY
+  # volumeClaimTemplate added anywhere under deploy/k8s/base/ needs a matching
+  # patch in THIS file. Miss one and that workload is Pending on FABRIC with no
+  # other symptom — no event on the Deployment, no failing probe, nothing in
+  # the pod's logs because the pod never starts. The claim count here must
+  # track the claim count in deploy/k8s/base/.
+  # tests/unit/test_data_tier_placement.py now enforces this: it enumerates the
+  # claims in the rendered base and fails if any of them lacks a
+  # storageClassName patch in this overlay. If you add a claim and that test
+  # goes red, the test is right and this list is short.
+  #
+  # ACCEPTED RISK, recorded rather than discovered: 8Gi of Prometheus
+  # time-series data on local-path is untested. It is small in absolute terms,
+  # but note WHERE it lands. Prometheus is NOT pinned to the state tier — it
+  # has no entry in deploy/k8s/overlays/fabric/placement.yaml at all, and no
+  # nodeSelector or toleration in deploy/k8s/base/monitoring.yaml. state-1
+  # carries the `tier=state:NoSchedule` taint (B-111, see the timescaledb block
+  # in placement.yaml), so Prometheus CANNOT land on state-1 and therefore
+  # cannot use its 100 GB allocation. It schedules on whichever untainted node
+  # the scheduler picks — edge-1 (`tier=edge`) or a `tier=pipeline` worker,
+  # all of which have 40 GB disks. local-path volumes are node-local and bind
+  # on first use (WaitForFirstConsumer), so the claim binds on that node and
+  # the PV's node affinity then pins every later Prometheus pod to it. On a
+  # pipeline worker that 8Gi stacks with nats's 5Gi and pg-backup's 20Gi on the
+  # same 40 GB disk — which is the node-level filesystem alert argued for in
+  # placement.yaml consequence 3 (B-102), now with one more claim in the sum.
+  # What bounds the growth is not this patch but the hard cap
+  # `--storage.tsdb.retention.size=6GB` on the Prometheus container
+  # (deploy/k8s/base/monitoring.yaml:199, with the sizing argument at
+  # monitoring.yaml:108-118). If anyone raises the 8Gi request here, raise that
+  # flag in the same change or the extra space is unreachable.
+  #
+  # DELIBERATELY NOT DONE: (a) adding storageClassName to
+  # deploy/k8s/base/monitoring.yaml. The base must stay portable to kind, whose
+  # default StorageClass binds this claim already; hardcoding `local-path` in
+  # the base would couple it to one distribution's provisioner name, which is
+  # the whole reason this overlay exists. (b) Pinning Prometheus to a tier in
+  # placement.yaml, or shrinking the 8Gi request. Both are placement/sizing
+  # decisions outside the agreed scope of this change; they are reachable by
+  # editing placement.yaml and monitoring.yaml respectively, and would want the
+  # two `--storage.tsdb.retention.*` flags at
+  # deploy/k8s/base/monitoring.yaml:198-199 looked at in the same pass.
+  - target:
+      kind: PersistentVolumeClaim
+      name: prometheus-data
     patch: |
       - op: add
         path: /spec/storageClassName

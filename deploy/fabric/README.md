@@ -179,6 +179,30 @@ Valid stage names are `slice`, `rke2`, `kubeconfig`, `deps` and `app`. A typo is
 **refused** rather than silently matching nothing, and the help text lists
 exactly the valid stages.
 
+### The RKE2 version is pinned
+
+The `rke2` stage installs a **fixed** version of RKE2 — Rancher's Kubernetes
+distribution — rather than whatever is newest. The version is
+`v1.36.7+rke2r1`, and the pin lives in one place: `deploy/fabric/fleetctl.py`.
+
+Why pin at all? Left to itself, the RKE2 installer follows a moving target
+called the `stable` channel. "Stable" does not mean "unchanging" — it means
+"whatever Rancher currently recommends", and that pointer moves on its own
+schedule. It did move, and `up` stopped working from one day to the next
+**without a single line of this repository changing**. Pinning removes that
+whole class of surprise: two people running the same commit, months apart, now
+get the same Kubernetes version.
+
+You can override the pin with `up --rke2-version VERSION`. Be careful with it.
+Anything newer than v1.36 currently breaks the cluster outright — not subtly,
+but completely, with the server refusing to start at all. The reason and the
+error message are in the [Gotchas](#gotchas) table below. If you do not have a
+specific reason to override it, do not.
+
+The pinned version is not a guess. It was confirmed working on a real
+five-node FABRIC slice: all five machines joined, reported `Ready`, and carried
+the correct tier labels.
+
 ### Safety behaviours worth knowing
 
 The script is unusually careful about partial failure, because a half-created
@@ -388,8 +412,22 @@ The same applies to the image tag, substituted from `git rev-parse HEAD` unless
 ## Secrets
 
 `app` generates the database password with `secrets.token_urlsafe` and creates
-the Secret directly, so **it never touches disk**. Three role passwords are
-generated, all different, and the exporter role deliberately gets none.
+the Secret directly, so **it never touches disk**. Four passwords are
+generated, all different, and the exporter role deliberately gets none:
+
+| Key | Who uses it |
+|---|---|
+| `POSTGRES_PASSWORD` | The `fleet` superuser, which owns the tables |
+| `FLEET_WRITER_PASSWORD` | The `fleet_writer` role — the stream processor |
+| `FLEET_API_PASSWORD` | The `fleet_api` role — the read API |
+| `GRAFANA_RO_PASSWORD` | The `grafana_ro` role — the Grafana datasource |
+
+These four names must match the ones in
+[`deploy/k8s/overlays/kind/secret.env.example`](../k8s/overlays/kind/secret.env.example)
+exactly, because the database migration script sets each role's password from
+the variable of that name. A test compares the two lists and fails if either
+side gains a key on its own — see the second note under
+[Gotchas](#gotchas) for what happened the last time they drifted apart.
 
 An existing complete Secret is left alone; an older incomplete one is
 **completed without touching the superuser password**; a partially completed one
@@ -425,6 +463,7 @@ write-up rather than letting a reviewer find it.
 | `up --only STAGES` | Run specific stages: `slice`, `rke2`, `kubeconfig`, `deps`, `app` |
 | `up --lease-days N` | Lease length. Default 14; FABRIC's own default is 1. |
 | `up --image-tag TAG` | Override the image tag |
+| `up --rke2-version VERSION` | Override the RKE2 version. Default `v1.36.7+rke2r1`; anything above v1.36 breaks the cluster — see [Gotchas](#gotchas). |
 | `logs` | Read RKE2 installation state from the nodes |
 | `tunnel` | Print both tunnel commands, filled in |
 | `ssh-config` | Write `Host fleet-*` entries into the bundle's SSH configuration |
@@ -453,6 +492,25 @@ write-up rather than letting a reviewer find it.
 | Pods `Pending` with no other symptom | A node is missing its tier label | `kubectl get nodes -L tier` |
 | The `rke2` stage seems hung | 15–25 minutes is normal; most of it is transfer | `fleetctl.py logs`; an unchanging temp directory means stalled |
 | `no matches for kind ScaledObject` | KEDA's definitions are not established yet | `deps` waits for them |
+| The `rke2` stage dies at `systemctl enable --now rke2-server`, and the node logs `level=fatal msg="ingress-nginx is no longer supported as a standalone ingress controller..."` over and over as systemd restarts it | The RKE2 version is above v1.36 — either `--rke2-version` was passed, or the pin in `deploy/fabric/fleetctl.py` was raised. v1.37 removed the setting this project relies on | Use the pinned `v1.36.7+rke2r1`. Do not override it. See the note below |
+| `couldn't find key FLEET_API_PASSWORD in Secret fleet/fleet-db-<hash>`, after an earlier line that read `generated the fleet-db secret with 3 password(s)` and looked like success. fleet-api pods sit in `CreateContainerConfigError` and the database migration Job fails | The generated Secret was one password short. On FABRIC the Secret is created by `fleetctl.py` rather than read from a file, so the usual `secret.env` completeness check never runs on this path | Already fixed — the Secret now carries four passwords. On an older cluster, re-run `up --only app`; it completes an existing Secret without touching the superuser password |
+
+**More on the ingress-nginx fatal.** RKE2 v1.37 dropped support for asking it
+to install `ingress-nginx` on its own. This project asks for exactly that,
+because its one web route and its port mapping are written for ingress-nginx.
+On v1.37 the server does not quietly ignore the request — it treats it as a
+fatal error and exits immediately, so systemd keeps restarting it and you
+never get a cluster at all. Pinning to v1.36.7 avoids this. Moving off v1.36
+one day is possible, but it means rewriting the ingress manifests for a
+different controller (traefik) first; see
+[`deploy/k8s/overlays/fabric/README.md`](../k8s/overlays/fabric/README.md).
+
+**More on the missing password.** The local `kind` environment builds this
+Secret from a `secret.env` file, and a check refuses to apply if a key is
+missing. FABRIC does not use that file — `fleetctl.py` generates the passwords
+itself — so that check never ran here, and the only visible clue was a count
+in a success message. The two environments are now kept in step by a test that
+compares both lists and fails if either one gains a key alone.
 
 ---
 

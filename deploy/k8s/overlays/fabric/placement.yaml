@@ -91,10 +91,48 @@ spec:
         tier: pipeline
 
 ---
-# The data tier pins to state-1 and stays there, because local-path volumes are
-# node-local: a pod rescheduled elsewhere cannot see its own data. This is the
-# single point of failure §10 accepts by design — the redundancy story is
-# JetStream replay and the pg-backup CronJob, not replication.
+# ---------------------------------------------------------------------------
+# The data tier: ONE resident on state-1, not three.
+#
+# state-1 is still a single point of failure for the database, and §10 still
+# accepts that by design. What changed is what the acceptance is priced
+# against. §10's redundancy story is "JetStream replay and the pg-backup
+# CronJob" — and both of those used to be pinned to state-1 too, on the same
+# local-path filesystem as the database they exist to recover. That made the
+# story circular: the one failure the buffer and the backup cover is the
+# failure that destroys them both along with their subject. A buffer sharing a
+# disk with the database it protects is not a buffer (B-105), and a backup on
+# the node whose loss is the restore trigger makes the documented 24 h RPO
+# infinite (B-101, CRITICAL).
+#
+# So nats and pg-backup now land on the pipeline tier and timescaledb is the
+# only thing here that names `tier: state`. Three consequences, stated rather
+# than discovered:
+#
+#  1. Two nodes can now take ingestion down instead of one — worker-N's loss
+#     stalls the buffer, state-1's loss stalls the database. In exchange, the
+#     number of nodes whose single loss destroys the buffer *and* the database
+#     *and* every backup together goes from one to zero. Since the buffer and
+#     the backup exist specifically to survive the database's node, that is the
+#     correct direction.
+#  2. The processor→nats hop becomes same-node (the processor is already
+#     `tier: pipeline`) and ingest→nats becomes cross-node. At 25–250 msg/s
+#     that trade is free, and it moves the hop that carries acks onto loopback.
+#  3. local-path binds on first use, so nats's 5Gi and pg-backup's 20Gi land on
+#     whichever pipeline node the scheduler picks first and stay there — the
+#     PV's node affinity then pins every later pod to that node, which is why
+#     the CronJob cannot drift between worker-1 and worker-2 once bound. Both
+#     could land on the same 40 GB worker. Worst case is ~25 GiB of declared
+#     claims on a 40 GB disk against state-1's 100 GB, so the node-level
+#     filesystem alert B-102 asks for matters on the pipeline tier too, not
+#     just on state-1.
+#
+# Migrating an EXISTING cluster is not a no-op: nats-0's PV is already bound on
+# state-1 and `tier: pipeline` cannot see it, so the pod goes Pending rather
+# than moving. Delete the PVC (losing the buffer's contents) or drain the
+# stream first. Stage 3 has never run (§15), so today this is a fresh-deploy
+# change.
+# ---------------------------------------------------------------------------
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -104,9 +142,12 @@ spec:
   template:
     spec:
       nodeSelector:
-        tier: state
+        tier: pipeline
 
 ---
+# The one deliberate resident of state-1: the database is where local-path's
+# node affinity is load-bearing, because 20Gi of hypertable cannot follow a
+# pod. The toleration is the other half of B-111 — see the block below.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -117,9 +158,52 @@ spec:
     spec:
       nodeSelector:
         tier: state
+      # ------------------------------------------------------------------
+      # B-111. state-1 is *labelled* `tier=state` and the label is what every
+      # nodeSelector in this file matches, but a label constrains only the
+      # pods that remember to use it. Nothing stops a future workload, a
+      # `kubectl run`, or a DaemonSet with no nodeSelector from landing on the
+      # node whose disk the whole pipeline's durability depends on — and one
+      # DaemonSet already does exactly that (B-112, ingress-nginx on all five
+      # nodes). This project argues for structural guarantees over conventions
+      # everywhere else (`ingest.yaml:5-8` makes that case about loopback
+      # binding), and the data tier was the one place it did not.
+      #
+      # The constraint is a taint on the node: `tier=state:NoSchedule`, set by
+      # the RKE2 agent config in deploy/fabric/fleetctl.py. These tolerations
+      # are what let the deliberate residents through.
+      #
+      # ORDER MATTERS, in this direction only. Tolerations without the taint
+      # are inert; the taint without tolerations leaves timescaledb-0 Pending
+      # forever with its volume on the node it may no longer use. So the
+      # tolerations land first — here — and the taint follows. Both halves are
+      # needed for the finding to be closed; the half in this file is the one
+      # that is safe to ship alone.
+      #
+      # NoSchedule, not NoExecute: NoExecute would evict a running database on
+      # any taint reconciliation, which is a cure worse than the disease.
+      # RKE2's own CNI and node-local DaemonSets carry blanket
+      # `operator: Exists` tolerations and are unaffected.
+      # ------------------------------------------------------------------
+      tolerations:
+        - key: tier
+          operator: Equal
+          value: state
+          effect: NoSchedule
 
 ---
-# Runs beside the database it dumps, so the backup does not cross the network.
+# B-101. This used to say "runs beside the database it dumps, so the backup
+# does not cross the network" — which bought one saved network hop per night
+# and paid for it with the entire recovery story, because local-path's
+# WaitForFirstConsumer then bound the 20Gi backup PVC on state-1 as well. §10
+# says "a node loss on state-1 means restore from the pg-backup CronJob"; the
+# backup was on state-1.
+#
+# One nightly `pg_dump -h timescaledb` across the node network is the whole
+# cost. This is still not off-cluster — a slice-wide loss takes both — so the
+# §11 P8 restore drill must be rehearsed with state-1 *stopped* rather than
+# with the database dropped, which is the only version of the drill that
+# exercises what this placement is for.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -131,9 +215,15 @@ spec:
       template:
         spec:
           nodeSelector:
-            tier: state
+            tier: pipeline
 
 ---
+# The migrate Job stays on state-1 deliberately: it is one short-lived pod
+# holding superuser credentials, and it is the one workload whose proximity to
+# PGDATA is worth a toleration rather than a relocation. Moving it to the
+# pipeline tier would also work and would leave state-1 running nothing but
+# the database; that is a larger change than the signed-off data-tier scope,
+# and is recorded in REPORT.md rather than taken here.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -144,3 +234,8 @@ spec:
     spec:
       nodeSelector:
         tier: state
+      tolerations:
+        - key: tier
+          operator: Equal
+          value: state
+          effect: NoSchedule
