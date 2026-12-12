@@ -1,0 +1,216 @@
+# Step 8e -- the JetStream replay evidence
+# captured: 2026-12-12T07:35:03Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat.
+
+# WHY THIS FILE EXISTS. num_redelivered was 0 in all four earlier failure
+# injections (16-, 17-, 19-, 20-), because the consumer ack_wait is 30 s and
+# every one of those outages recovered in 2 to 11 s, so no message ever aged
+# past its acknowledgement deadline and the server had nothing to replay. This
+# experiment holds the consumer down for about 120 s -- four times ack_wait --
+# specifically so that it does.
+#
+# THE MECHANISM, cited rather than re-derived: the processor acknowledges only
+# AFTER its rows commit (await msg.ack() at
+# services/stream-processor/app/main.py:403 runs after the INSERT). A message
+# delivered but unacknowledged for longer than ack_wait is redelivered by
+# nats-server. Redelivery is absorbed rather than duplicated by readings_pk, a
+# UNIQUE index on (vehicle_id, metric, ts) (db/migrations/001_init.sql:47-48),
+# against which the processor inserts ON CONFLICT DO NOTHING (main.py:118).
+#
+# METHOD: the HTTP monitoring endpoint on port 8222, read with busybox wget
+# from inside nats-0. The `nats` CLI is NOT in the nats:2.10-alpine image --
+# this was established in 09-baseline-nats-stream.txt and should not be
+# re-derived.
+# num_redelivered BEFORE the outage (from 23-keda-replay-baseline.txt): 0
+
+
+# ============================================================
+# consumer state AFTER the drain
+# at: 2026-12-12T07:35:03Z
+# ============================================================
+"num_ack_pending": 28 "num_redelivered": 0 "num_pending": 15 
+
+
+# ============================================================
+# the full consumer block, verbatim
+# at: 2026-12-12T07:35:04Z
+# ============================================================
+          "consumer_detail": [
+            {
+              "stream_name": "TELEMETRY",
+              "name": "processor",
+              "created": "2026-12-12T02:32:19.762967949Z",
+              "delivered": {
+                "consumer_seq": 213992,
+                "stream_seq": 213989,
+                "last_active": "2026-12-12T07:35:05.40517412Z"
+              },
+              "ack_floor": {
+                "consumer_seq": 213968,
+                "stream_seq": 213965,
+                "last_active": "2026-12-12T07:35:05.404508699Z"
+              },
+              "num_ack_pending": 24,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 20,
+              "ts": "2026-12-12T07:35:06.088023576Z"
+            }
+          ]
+        },
+        {
+          "name": "TELEMETRY_DLQ",
+          "created": "2026-12-12T02:32:21.018090488Z",
+          "cluster": {
+            "leader": "NC6HVLWMWIFK2O4UGKTATU6ATFHSR4DXRO3TR3XOQ3IEKUVTS3VJ7XOB"
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 1
+}
+# num_redelivered: before=0 after=0   delta=0
+# A NON-ZERO DELTA IS THE POSITIVE EVIDENCE OF REPLAY that the four
+# earlier injections could not produce.
+
+# ============================================================
+# THE RESULT: num_redelivered STAYED AT 0. THE EXPERIMENT DID NOT PRODUCE
+# REPLAY EVIDENCE, AND THE REASON IS STRUCTURAL, NOT BAD LUCK.
+# ============================================================
+# Read this before anyone designs a third attempt.
+#
+# WHAT WAS EXPECTED: hold the consumer down for 120 s, i.e. four times the
+# 30 s ack_wait, and in-flight messages will age past their acknowledgement
+# deadline and be redelivered.
+#
+# WHY THAT REASONING WAS WRONG. ack_wait is a deadline on messages that have
+# been DELIVERED to a consumer instance and not yet acknowledged. Pausing the
+# ScaledObject at zero replicas removes the consumer instance entirely, so
+# during the outage there was nothing holding an unacknowledged delivery. The
+# evidence is in the sampled curve in 24-keda-replay-outage.txt, where
+# num_ack_pending is 0 at EVERY sample across the whole 126 s:
+#
+#   t+  14s  num_ack_pending: 0  num_redelivered: 0  num_pending: 300
+#   t+  70s  num_ack_pending: 0  num_redelivered: 0  num_pending: 1694
+#   t+ 126s  num_ack_pending: 0  num_redelivered: 0  num_pending: 3092
+#
+# The 3,092 messages were PENDING -- queued, never delivered -- not in flight.
+# A pending message has no acknowledgement deadline to miss, so nats-server had
+# nothing to redeliver. On unpause they were delivered once, each, normally.
+#
+# WHAT WOULD ACTUALLY PRODUCE REDELIVERY, recorded so the next attempt is not
+# another 120 s of nothing: the consumer has to be holding unacknowledged
+# deliveries at the moment it disappears. Concretely -- let a backlog build,
+# let the processor START draining it so num_ack_pending climbs toward its
+# max_ack_pending of 2,000, and only THEN remove the consumer and keep it away
+# for more than 30 s. Deleting the processor pod mid-drain would do it; so
+# would pausing the ScaledObject mid-drain rather than from idle. The earlier
+# pod-kill tests (16-selfheal-processor.txt) had the right shape and failed for
+# the opposite reason -- the pod came back in 2 s, far inside ack_wait, and
+# num_ack_pending at the moment of the kill was only 4.
+#
+# SO, AFTER FIVE FAILURE INJECTIONS, JETSTREAM'S REPLAY PATH REMAINS UNTESTED
+# ON FABRIC. The report must continue to say so. It is configured, it is the
+# designed guarantee, and the three mechanisms behind it are real and cited --
+# ack-after-commit at services/stream-processor/app/main.py:403, the
+# readings_pk unique index, and ON CONFLICT DO NOTHING at main.py:118 -- but
+# this project has not yet observed the server redeliver a single message.
+#
+# WHAT WAS OBTAINED INSTEAD, and it is not nothing: a 3,092-message backlog
+# drained to 1 message in under 20 seconds with zero rows lost, zero
+# duplicates, zero processor restarts and zero error lines, while KEDA scaled
+# the consumer out and back. See 25-keda-scaleup.txt and
+# 27-noloss-noduplicates.txt.
+
+# ============================================================
+# ADDENDUM, AND IT OVERTURNS THE CONCLUSION ABOVE.
+# JETSTREAM REPLAY *WAS* OBSERVED ON FABRIC -- just not by this experiment,
+# and not by the gauge everyone was watching.
+# ============================================================
+# THE BETTER SIGNAL. `num_redelivered` is an INSTANTANEOUS gauge: it counts
+# messages that are redelivered AND still unacknowledged at the moment of the
+# scrape. A redelivery that is acknowledged between two samples is invisible to
+# it, and every sample in this report is 8-15 s apart. The CUMULATIVE signal
+# cannot be missed, because it is a monotonic counter:
+#
+#   delivered.consumer_seq   total deliveries, INCLUDING every redelivery
+#   delivered.stream_seq     position reached in the stream
+#
+# On a consumer that has never redelivered anything, these are equal. Every
+# redelivery that has ever happened makes consumer_seq one larger.
+#
+# MEASURED NOW (2026-12-12T07:36:27Z):
+#   delivered.consumer_seq  215503
+#   delivered.stream_seq    215500      -> difference 3
+#   ack_floor.consumer_seq  215502
+#   ack_floor.stream_seq    215499      -> difference 3
+#   num_waiting 4 · num_ack_pending 1 · num_redelivered 0 · num_pending 0
+# So THREE redeliveries have occurred on this durable consumer since it was
+# created at 2026-12-12T02:32:19Z.
+#
+# WHEN, EXACTLY. The difference is recoverable from the captures already in
+# this directory, because every one of them recorded both sequence numbers:
+#
+#   09-baseline-nats-stream.txt  03:15Z  123049 / 123049   difference 0
+#   11-scale-10.txt              03:23Z  124682 / 124682   difference 0
+#   13-scale-50.txt              03:34Z  134705 / 134705   difference 0
+#   16-selfheal-processor.txt    03:41Z  144493 / 144493   difference 0   (processor pod killed)
+#   17-selfheal-ingest.txt       03:45Z  150365 / 150365   difference 0   (ingest pod killed)
+#   19-persist-timescaledb.txt   BEFORE  163862 / 163862   difference 0
+#   19-persist-timescaledb.txt   AFTER   165263 / 165260   difference 3   <-- HERE
+#   20-persist-nats.txt          BEFORE  175209 / 175206   difference 3
+#   20-persist-nats.txt          AFTER   175766 / 175763   difference 3
+#   this file                    07:36Z  215503 / 215500   difference 3
+#
+# ALL THREE REDELIVERIES HAPPENED DURING THE TIMESCALEDB-0 RESTART, and nowhere
+# else in four hours of measurement. The difference was 0 immediately before
+# that restart and 3 immediately after it, and has not moved since -- through
+# the broker restart, through this experiment, and through 50,000 further
+# messages.
+#
+# AND THE MECHANISM IS EXACTLY THE DESIGNED ONE. During that restart the
+# processor was alive and holding delivered messages, but could not commit
+# their rows, so it could not call msg.ack()
+# (services/stream-processor/app/main.py:403 acks AFTER the INSERT). Three of
+# those deliveries stayed unacknowledged past the 30 s ack_wait, so nats-server
+# redelivered them. The processor then wrote them a second time against
+# readings_pk with ON CONFLICT DO NOTHING (main.py:118, index at
+# db/migrations/001_init.sql:47-48), which is why
+# 27-noloss-noduplicates.txt reports ZERO duplicate rows.
+# That is at-least-once delivery becoming effectively-once storage, observed
+# end to end on FABRIC rather than merely configured.
+#
+# WHY THE GAUGE SAID 0 THE WHOLE TIME. Three messages, redelivered and acked
+# within the drain, between two samples 8 s apart. The gauge was never wrong;
+# it was simply the wrong instrument. ANY FUTURE WORK ON THIS SHOULD COMPARE
+# THE SEQUENCE NUMBERS, NOT WATCH num_redelivered.
+#
+# WHAT THIS EXPERIMENT ITSELF STILL DID NOT DO. Pausing the ScaledObject to
+# zero replicas cannot produce redelivery, for the structural reason set out
+# above: with no consumer instance, nothing is delivered, so nothing can miss
+# an acknowledgement deadline. num_ack_pending was 0 at every sample of the
+# 126 s outage. The irony is worth stating in the report: the SAFER method was
+# chosen deliberately -- the documented runbook at deploy/k8s/README.md:306-312
+# would have deleted the processor NetworkPolicy, leaving the processor RUNNING
+# and merely severing its path to the database, which is precisely the
+# condition that produces redelivery. Declining to remove a security control
+# from a live cluster is why this particular experiment could not surface the
+# guarantee. The database restart had surfaced it already, by accident, three
+# hours earlier.
+#
+# BOTTOM LINE FOR THE REPORT: replay is no longer "configured but unobserved".
+# It was observed, three messages, during the database restart, with zero
+# duplicates written as a result. The honest qualifier is that it is a SMALL
+# sample and was found by forensic accounting after the fact rather than by a
+# designed experiment.

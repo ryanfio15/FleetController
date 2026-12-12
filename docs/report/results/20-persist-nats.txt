@@ -1,0 +1,808 @@
+# FABRIC persistence test 4b: restart nats-0 under load (50 vehicles, ~500 rows/sec)
+# captured: 2026-12-12T04:01:32Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows under each ==== banner. Do not reformat.
+#
+# WHAT IS BEING TESTED. nats-0 is the ONLY broker (num_replicas 1), so while it
+# is down ingest cannot publish and MUST answer 503 with Retry-After rather than
+# accept data it cannot durably hold. That 503 is a FEATURE, not a failure:
+# services/ingest-api/app/main.py:517-527 returns it with the Retry-After header
+# and the sim treats it as retryable with jittered backoff, holding the readings
+# in its own ring buffer. So the expected signature of this experiment is:
+# 503s > 0, sim-car restarts = 0, and no hole in the readings timeline once the
+# sims flush what they buffered.
+#
+# HOW 503s ARE COUNTED HERE. NOT `grep -ci 503` -- that matched the digits 503
+# inside a 32-hex-char batch_id and produced four phantom 503s at the
+# 10-vehicle stage (the correction is written up in 11-scale-10.txt). The real
+# measurement is three-way:
+#   1. ingest-api own counter, per pod: ingest_requests_total{status="503"},
+#      defined at services/ingest-api/app/main.py:38-40 and incremented on every
+#      outcome, so an absent label value is a true zero. CUMULATIVE, so one
+#      sweep after the outage captures the whole window.
+#   2. Envoy response-code classes, per pod, from the exact-path 9100
+#      /stats/prometheus route (deploy/envoy/envoy.yaml:288-290). Needed because
+#      Envoy answers 503 ITSELF on circuit-breaker overflow without reaching
+#      ingest-api (envoy.yaml:315-320).
+#   3. The real log strings, "jetstream not connected" (main.py:496) and
+#      "publish failed" (main.py:518) -- never the number.
+#
+# PREFLIGHT: device-side buffer capacity, services/vehicle-sim/app/settings.py:
+#   buffer_max_readings 20_000 per vehicle; at 10 readings/sec that is 2,000 s =
+#   33 min 20 s PER VEHICLE, and the buffer is per-sim so that figure does not
+#   shrink with fleet size (50 x 20,000 = 1,000,000 readings fleet-wide).
+#   max_batches_per_flush is 1 ON PURPOSE so a recovering device offers no more
+#   load than a healthy one -- see the long derivation in settings.py. A restart
+#   measured in seconds is three orders of magnitude inside that budget, which
+#   is why no overflow is expected.
+#
+# PREFLIGHT: volume identity before anything is touched --
+#   data-nats-0  Bound  pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73  5Gi  RWO  local-path
+
+
+
+# ============================================================
+# BEFORE: volume identity
+# at: 2026-12-12T04:01:32Z
+# ============================================================
+NAME          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+data-nats-0   Bound    pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            local-path     <unset>                 24h   Filesystem
+# PV bound to data-nats-0 BEFORE: pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73
+NAME     READY   STATUS    RESTARTS   AGE   IP          NODE       NOMINATED NODE   READINESS GATES
+nats-0   1/1     Running   0          24h   10.42.2.9   worker-1   <none>           <none>
+
+
+# ============================================================
+# BEFORE: the FULL JetStream state. Every assertion after the restart is made against these values.
+# at: 2026-12-12T04:01:34Z
+# ============================================================
+{
+  "memory": 0,
+  "storage": 303573267,
+  "reserved_memory": 0,
+  "reserved_storage": 4563402752,
+  "accounts": 1,
+  "ha_assets": 0,
+  "api": {
+    "total": 9765,
+    "errors": 13
+  },
+  "server_id": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q",
+  "now": "2026-12-12T04:01:35.84392997Z",
+  "config": {
+    "max_memory": 6242159616,
+    "max_storage": 4831838208,
+    "store_dir": "/data/jetstream",
+    "sync_interval": 120000000000
+  },
+  "streams": 2,
+  "consumers": 1,
+  "messages": 175212,
+  "bytes": 303573267,
+  "account_details": [
+    {
+      "name": "$G",
+      "id": "$G",
+      "memory": 0,
+      "storage": 303573267,
+      "reserved_memory": 18446744073709551615,
+      "reserved_storage": 18446744073709551615,
+      "accounts": 0,
+      "ha_assets": 0,
+      "api": {
+        "total": 9765,
+        "errors": 13
+      },
+      "stream_detail": [
+        {
+          "name": "TELEMETRY",
+          "created": "2026-12-11T04:22:48.354209497Z",
+          "cluster": {
+            "leader": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q"
+          },
+          "config": {
+            "name": "TELEMETRY",
+            "subjects": [
+              "TELEMETRY.*"
+            ],
+            "retention": "limits",
+            "max_consumers": -1,
+            "max_msgs": -1,
+            "max_bytes": 4294967296,
+            "max_age": 86400000000000,
+            "max_msgs_per_subject": -1,
+            "max_msg_size": -1,
+            "discard": "new",
+            "storage": "file",
+            "num_replicas": 1,
+            "duplicate_window": 120000000000,
+            "compression": "none",
+            "allow_direct": false,
+            "mirror_direct": false,
+            "sealed": false,
+            "deny_delete": false,
+            "deny_purge": true,
+            "allow_rollup_hdrs": false,
+            "consumer_limits": {}
+          },
+          "state": {
+            "messages": 175212,
+            "bytes": 303573267,
+            "first_seq": 1,
+            "first_ts": "2026-12-11T04:22:58.138493639Z",
+            "last_seq": 175212,
+            "last_ts": "2026-12-12T04:01:35.836556387Z",
+            "num_subjects": 50,
+            "consumer_count": 1
+          },
+          "consumer_detail": [
+            {
+              "stream_name": "TELEMETRY",
+              "name": "processor",
+              "created": "2026-12-12T02:32:19.762769615Z",
+              "config": {
+                "durable_name": "processor",
+                "name": "processor",
+                "deliver_policy": "all",
+                "ack_policy": "explicit",
+                "ack_wait": 30000000000,
+                "max_deliver": 1000,
+                "filter_subject": "TELEMETRY.*",
+                "replay_policy": "instant",
+                "max_waiting": 512,
+                "max_ack_pending": 2000,
+                "num_replicas": 0
+              },
+              "delivered": {
+                "consumer_seq": 175209,
+                "stream_seq": 175206,
+                "last_active": "2026-12-12T04:01:35.455599588Z"
+              },
+              "ack_floor": {
+                "consumer_seq": 175173,
+                "stream_seq": 175170,
+                "last_active": "2026-12-12T04:01:35.454995242Z"
+              },
+              "num_ack_pending": 36,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 6,
+              "ts": "2026-12-12T04:01:35.843971138Z"
+            }
+          ]
+        },
+        {
+          "name": "TELEMETRY_DLQ",
+          "created": "2026-12-12T02:32:21.018090488Z",
+          "cluster": {
+            "leader": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q"
+          },
+          "config": {
+            "name": "TELEMETRY_DLQ",
+            "subjects": [
+              "TELEMETRY_DLQ"
+            ],
+            "retention": "limits",
+            "max_consumers": -1,
+            "max_msgs": -1,
+            "max_bytes": 268435456,
+            "max_age": 604800000000000,
+            "max_msgs_per_subject": -1,
+            "max_msg_size": -1,
+            "discard": "old",
+            "storage": "file",
+            "num_replicas": 1,
+            "duplicate_window": 120000000000,
+            "compression": "none",
+            "allow_direct": false,
+            "mirror_direct": false,
+            "sealed": false,
+            "deny_delete": false,
+            "deny_purge": false,
+            "allow_rollup_hdrs": false,
+            "consumer_limits": {}
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 1
+}
+
+# extracted for comparison:
+#   stream created : "created": "2026-12-11T04:22:48.354209497Z"
+#   first_seq      : "first_seq": 1
+#   first_ts       : "first_ts": "2026-12-11T04:22:58.138493639Z"
+#   last_seq       : "last_seq": 175212
+#   messages       : "messages": 175212
+#   num_subjects   : "num_subjects": 50
+#   consumer_count : "consumer_count": 1
+
+
+# ============================================================
+# BEFORE: readings count, newest reading, database clock
+# at: 2026-12-12T04:01:35Z
+# ============================================================
+ 3504440 | 2026-12-12 04:01:35.420782+00 | 2026-12-12 04:01:37.278636+00
+
+
+# ============================================================
+# BEFORE: per-pod ingest outcome counters (the 503 baseline to subtract from)
+# at: 2026-12-12T04:01:37Z
+# ============================================================
+--- ingest-55b74645df-5wm5k
+ingest_readings_total 0.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-b4q24
+ingest_requests_total{status="202"} 22636.0
+ingest_readings_total 452860.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-kq6p9
+ingest_requests_total{status="202"} 16194.0
+ingest_readings_total 323940.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-zrg9t
+ingest_readings_total 0.0
+ingest_nats_connected 1.0
+# total sim-car container restarts BEFORE: 0
+
+
+# ============================================================
+# THE KILL: kubectl -n fleet delete pod nats-0 --wait=false
+# at: 2026-12-12T04:01:42Z
+# ============================================================
+# wall clock immediately BEFORE the delete: 2026-12-12T04:01:42Z (epoch 1797048102)
+pod "nats-0" deleted from fleet namespace
+# wall clock immediately AFTER the delete returned: 2026-12-12T04:01:43Z
+
+
+# ============================================================
+# DURING + RECOVERY: nats-0 polled every 2 s. Deliberately a CHEAP poll -- one kubectl call per iteration -- so the measurement does not add latency to the window it is measuring. sim-car restarts are sampled alongside, because a sim that CRASHES instead of buffering is a finding.
+# at: 2026-12-12T04:01:43Z
+# ============================================================
+t+   3s  nats-0=0/1/ContainerCreating  sim-car restarts total=0
+t+   5s  nats-0=0/1/Running  
+t+   8s  nats-0=1/1/Running  
+
+# TIME TO READY (1/1) = 8 s from the instant immediately before the delete.
+
+
+# ============================================================
+# DURING: the 503 evidence, swept AFTER the fact because the counters are cumulative. ingest-api counters first.
+# at: 2026-12-12T04:01:50Z
+# ============================================================
+--- ingest-55b74645df-5wm5k
+ingest_readings_total 0.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-b4q24
+ingest_requests_total{status="202"} 22714.0
+ingest_requests_total{status="503"} 24.0
+ingest_readings_total 454700.0
+ingest_nats_connected 0.0
+--- ingest-55b74645df-kq6p9
+ingest_requests_total{status="202"} 16217.0
+ingest_requests_total{status="503"} 19.0
+ingest_readings_total 324400.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-zrg9t
+ingest_readings_total 0.0
+ingest_nats_connected 1.0
+
+
+# ============================================================
+# DURING: Envoy's own response-code classes per pod (catches an Envoy-generated 503 that never reached ingest-api)
+# at: 2026-12-12T04:01:55Z
+# ============================================================
+--- ingest-55b74645df-5wm5k
+# TYPE envoy_cluster_upstream_rq_pending_overflow counter
+# TYPE envoy_http_downstream_rq_total counter
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="admin"} 2
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="observability"} 10
+# TYPE envoy_http_downstream_rq_xx counter
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability"} 9
+# TYPE envoy_listener_admin_http_downstream_rq_xx counter
+envoy_listener_admin_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+# TYPE envoy_listener_http_downstream_rq_xx counter
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability",envoy_listener_address="0.0.0.0_9100"} 9
+--- ingest-55b74645df-b4q24
+# TYPE envoy_cluster_upstream_rq_pending_overflow counter
+# TYPE envoy_http_downstream_rq_total counter
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="admin"} 2
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="observability"} 8
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="telemetry"} 22775
+# TYPE envoy_http_downstream_rq_xx counter
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability"} 7
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="telemetry"} 22751
+envoy_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="telemetry"} 24
+# TYPE envoy_listener_admin_http_downstream_rq_xx counter
+envoy_listener_admin_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+# TYPE envoy_listener_http_downstream_rq_xx counter
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="telemetry",envoy_listener_address="0.0.0.0_8443"} 22751
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="telemetry",envoy_listener_address="0.0.0.0_8443"} 24
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability",envoy_listener_address="0.0.0.0_9100"} 7
+--- ingest-55b74645df-kq6p9
+# TYPE envoy_cluster_upstream_rq_pending_overflow counter
+# TYPE envoy_http_downstream_rq_total counter
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="admin"} 2
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="observability"} 8
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="telemetry"} 16269
+# TYPE envoy_http_downstream_rq_xx counter
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability"} 7
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="telemetry"} 16250
+envoy_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="telemetry"} 19
+# TYPE envoy_listener_admin_http_downstream_rq_xx counter
+envoy_listener_admin_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+# TYPE envoy_listener_http_downstream_rq_xx counter
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="telemetry",envoy_listener_address="0.0.0.0_8443"} 16250
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="telemetry",envoy_listener_address="0.0.0.0_8443"} 19
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability",envoy_listener_address="0.0.0.0_9100"} 7
+--- ingest-55b74645df-zrg9t
+# TYPE envoy_cluster_upstream_rq_pending_overflow counter
+# TYPE envoy_http_downstream_rq_total counter
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="admin"} 1
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="observability"} 4
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="telemetry"} 38
+# TYPE envoy_http_downstream_rq_xx counter
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability"} 3
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="telemetry"} 38
+# TYPE envoy_listener_admin_http_downstream_rq_xx counter
+# TYPE envoy_listener_http_downstream_rq_xx counter
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="telemetry",envoy_listener_address="0.0.0.0_8443"} 38
+envoy_listener_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="observability",envoy_listener_address="0.0.0.0_9100"} 3
+
+
+# ============================================================
+# DURING: the real log strings, with context. 'jetstream not connected' = main.py:496 (WARNING), 'publish failed' = main.py:518 (ERROR).
+# at: 2026-12-12T04:02:01Z
+# ============================================================
+count of "jetstream not connected" + "publish failed": 43
+count of log lines above INFO: 47
+--- up to 12 of those lines, verbatim ---
+{"ts": "2026-12-12T04:01:44.002907+00:00", "level": "WARNING", "service": "ingest-api", "logger": "ingest-api", "msg": "nats error", "nats_url": "nats://nats:4222", "error": "nats: unexpected EOF", "suppressed": 0, "exc": "nats.errors.UnexpectedEOF: nats: unexpected EOF"}
+{"ts": "2026-12-12T04:01:44.002506+00:00", "level": "WARNING", "service": "ingest-api", "logger": "ingest-api", "msg": "nats error", "nats_url": "nats://nats:4222", "error": "nats: unexpected EOF", "suppressed": 0, "exc": "nats.errors.UnexpectedEOF: nats: unexpected EOF"}
+{"ts": "2026-12-12T04:01:49.083936+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-40", "batch_id": "7a864ba188dd4f439503d38832f348c3", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.099964+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-24", "batch_id": "54b52217bda24647bb88a84b4ccf2135", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.217643+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-36", "batch_id": "02c10c2a28814e3c8aa279dbb8c86e1d", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.452543+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-49", "batch_id": "16ec90f38e2d4b088106e51178584432", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.476609+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-38", "batch_id": "58bd64a1ff6646b9842acf028ab185c9", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.651857+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-29", "batch_id": "f023cea965bd4a27b65ca744e66342d9", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.685859+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-13", "batch_id": "061de327a7c2439eb6dcfdc3ccd0a84f", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.716890+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-1", "batch_id": "2d3d52db533544168e79e3d643955ab6", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.859047+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-11", "batch_id": "bf7ec29b626841c6bc9364e67fbcf6ad", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+{"ts": "2026-12-12T04:01:49.870265+00:00", "level": "ERROR", "service": "ingest-api", "logger": "ingest-api", "msg": "publish failed", "vehicle_id": "sim-car-37", "batch_id": "b071048b8f104bef91099ed03102c748", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1061, in _request_new_style\n    return await asyncio.wait_for(future, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/app/main.py\", line 510, in post_telemetry\n    await js.publish(\n  File \"/usr/local/lib/python3.12/site-packages/nats/js/client.py\", line 181, in publish\n    msg = await self._nc.request(\n          ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1021, in request\n    msg = await self._request_new_style(\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1063, in _request_new_style\n    raise errors.TimeoutError\nnats.errors.TimeoutError: nats: timeout"}
+
+
+# ============================================================
+# DURING: the processor's view
+# at: 2026-12-12T04:02:03Z
+# ============================================================
+{"ts": "2026-12-12T04:01:43.999373+00:00", "level": "ERROR", "service": "stream-processor", "logger": "nats.aio.client", "msg": "nats: encountered error", "exc": "nats.errors.UnexpectedEOF: nats: unexpected EOF"}
+{"ts": "2026-12-12T04:01:44.001984+00:00", "level": "ERROR", "service": "stream-processor", "logger": "nats.aio.client", "msg": "nats: encountered error", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1353, in _select_next_server\n    await self._transport.connect(\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/transport.py\", line 121, in connect\n    r, w = await asyncio.wait_for(\n           ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/streams.py\", line 48, in open_connection\n    transport, _ = await loop.create_connection(\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1132, in create_connection\n    raise exceptions[0]\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1107, in create_connection\n    sock = await self._connect_sock(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1010, in _connect_sock\n    await self.sock_connect(sock, address)\n  File \"/usr/local/lib/python3.12/asyncio/selector_events.py\", line 651, in sock_connect\n    return await fut\n           ^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/selector_events.py\", line 691, in _sock_connect_cb\n    raise OSError(err, f'Connect call failed {address}')\nConnectionRefusedError: [Errno 111] Connect call failed ('10.43.165.95', 4222)"}
+{"ts": "2026-12-12T04:01:47.007419+00:00", "level": "ERROR", "service": "stream-processor", "logger": "nats.aio.client", "msg": "nats: encountered error", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/streams.py\", line 48, in open_connection\n    transport, _ = await loop.create_connection(\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1107, in create_connection\n    sock = await self._connect_sock(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1010, in _connect_sock\n    await self.sock_connect(sock, address)\n  File \"/usr/local/lib/python3.12/asyncio/selector_events.py\", line 651, in sock_connect\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1353, in _select_next_server\n    await self._transport.connect(\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/transport.py\", line 121, in connect\n    r, w = await asyncio.wait_for(\n           ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError"}
+{"ts": "2026-12-12T04:01:50.012775+00:00", "level": "ERROR", "service": "stream-processor", "logger": "nats.aio.client", "msg": "nats: encountered error", "exc": "Traceback (most recent call last):\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 520, in wait_for\n    return await fut\n           ^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/streams.py\", line 48, in open_connection\n    transport, _ = await loop.create_connection(\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1107, in create_connection\n    sock = await self._connect_sock(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 1010, in _connect_sock\n    await self.sock_connect(sock, address)\n  File \"/usr/local/lib/python3.12/asyncio/selector_events.py\", line 651, in sock_connect\n    return await fut\n           ^^^^^^^^^\nasyncio.exceptions.CancelledError\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/client.py\", line 1353, in _select_next_server\n    await self._transport.connect(\n  File \"/usr/local/lib/python3.12/site-packages/nats/aio/transport.py\", line 121, in connect\n    r, w = await asyncio.wait_for(\n           ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError"}
+-- processor pods and restart counts (must not crashloop)
+NAME                        RESTARTS   READY   NODE
+processor-f88699d5d-fdnqg   0          true    worker-2
+
+
+# ============================================================
+# AFTER: volume identity -- the persistence assertion
+# at: 2026-12-12T04:02:04Z
+# ============================================================
+NAME          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+data-nats-0   Bound    pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            local-path     <unset>                 24h   Filesystem
+# PV bound to data-nats-0 AFTER : pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73
+NAME     READY   STATUS    RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+nats-0   1/1     Running   0          22s   10.42.2.48   worker-1   <none>           <none>
+
+
+# ============================================================
+# AFTER: the FULL JetStream state again
+# at: 2026-12-12T04:02:06Z
+# ============================================================
+{
+  "memory": 0,
+  "storage": 304974232,
+  "reserved_memory": 0,
+  "reserved_storage": 4563402752,
+  "accounts": 1,
+  "ha_assets": 0,
+  "api": {
+    "total": 22,
+    "errors": 0
+  },
+  "server_id": "NC6HVLWMWIFK2O4UGKTATU6ATFHSR4DXRO3TR3XOQ3IEKUVTS3VJ7XOB",
+  "now": "2026-12-12T04:02:07.768491599Z",
+  "config": {
+    "max_memory": 6242159616,
+    "max_storage": 4831838208,
+    "store_dir": "/data/jetstream",
+    "sync_interval": 120000000000
+  },
+  "streams": 2,
+  "consumers": 1,
+  "messages": 175779,
+  "bytes": 304974232,
+  "account_details": [
+    {
+      "name": "$G",
+      "id": "$G",
+      "memory": 0,
+      "storage": 304974232,
+      "reserved_memory": 18446744073709551615,
+      "reserved_storage": 18446744073709551615,
+      "accounts": 0,
+      "ha_assets": 0,
+      "api": {
+        "total": 22,
+        "errors": 0
+      },
+      "stream_detail": [
+        {
+          "name": "TELEMETRY",
+          "created": "2026-12-11T04:22:48.354209497Z",
+          "cluster": {
+            "leader": "NC6HVLWMWIFK2O4UGKTATU6ATFHSR4DXRO3TR3XOQ3IEKUVTS3VJ7XOB"
+          },
+          "config": {
+            "name": "TELEMETRY",
+            "subjects": [
+              "TELEMETRY.*"
+            ],
+            "retention": "limits",
+            "max_consumers": -1,
+            "max_msgs": -1,
+            "max_bytes": 4294967296,
+            "max_age": 86400000000000,
+            "max_msgs_per_subject": -1,
+            "max_msg_size": -1,
+            "discard": "new",
+            "storage": "file",
+            "num_replicas": 1,
+            "duplicate_window": 120000000000,
+            "compression": "none",
+            "allow_direct": false,
+            "mirror_direct": false,
+            "sealed": false,
+            "deny_delete": false,
+            "deny_purge": true,
+            "allow_rollup_hdrs": false,
+            "consumer_limits": {}
+          },
+          "state": {
+            "messages": 175779,
+            "bytes": 304974232,
+            "first_seq": 1,
+            "first_ts": "2026-12-11T04:22:58.138493639Z",
+            "last_seq": 175779,
+            "last_ts": "2026-12-12T04:02:07.724285676Z",
+            "num_subjects": 50,
+            "consumer_count": 1
+          },
+          "consumer_detail": [
+            {
+              "stream_name": "TELEMETRY",
+              "name": "processor",
+              "created": "2026-12-12T02:32:19.762967949Z",
+              "config": {
+                "durable_name": "processor",
+                "name": "processor",
+                "deliver_policy": "all",
+                "ack_policy": "explicit",
+                "ack_wait": 30000000000,
+                "max_deliver": 1000,
+                "filter_subject": "TELEMETRY.*",
+                "replay_policy": "instant",
+                "max_waiting": 512,
+                "max_ack_pending": 2000,
+                "num_replicas": 0
+              },
+              "delivered": {
+                "consumer_seq": 175766,
+                "stream_seq": 175763,
+                "last_active": "2026-12-12T04:02:07.206115507Z"
+              },
+              "ack_floor": {
+                "consumer_seq": 175734,
+                "stream_seq": 175731,
+                "last_active": "2026-12-12T04:02:07.205351632Z"
+              },
+              "num_ack_pending": 32,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 16,
+              "ts": "2026-12-12T04:02:07.768515995Z"
+            }
+          ]
+        },
+        {
+          "name": "TELEMETRY_DLQ",
+          "created": "2026-12-12T02:32:21.018090488Z",
+          "cluster": {
+            "leader": "NC6HVLWMWIFK2O4UGKTATU6ATFHSR4DXRO3TR3XOQ3IEKUVTS3VJ7XOB"
+          },
+          "config": {
+            "name": "TELEMETRY_DLQ",
+            "subjects": [
+              "TELEMETRY_DLQ"
+            ],
+            "retention": "limits",
+            "max_consumers": -1,
+            "max_msgs": -1,
+            "max_bytes": 268435456,
+            "max_age": 604800000000000,
+            "max_msgs_per_subject": -1,
+            "max_msg_size": -1,
+            "discard": "old",
+            "storage": "file",
+            "num_replicas": 1,
+            "duplicate_window": 120000000000,
+            "compression": "none",
+            "allow_direct": false,
+            "mirror_direct": false,
+            "sealed": false,
+            "deny_delete": false,
+            "deny_purge": false,
+            "allow_rollup_hdrs": false,
+            "consumer_limits": {}
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 1
+}
+
+
+# ============================================================
+# DRAIN CURVE: num_pending every ~8 s until the lag is back to single digits
+# at: 2026-12-12T04:02:07Z
+# ============================================================
+t+  27s  "num_pending": 16  "num_redelivered": 0
+t+  35s  "num_pending": 6  "num_redelivered": 0
+t+  43s  "num_pending": 19  "num_redelivered": 0
+t+  51s  "num_pending": 8  "num_redelivered": 0
+# lag back under 10 at t+51s
+
+
+# ============================================================
+# AFTER: readings count
+# at: 2026-12-12T04:02:33Z
+# ============================================================
+ 3533440 | 2026-12-12 04:02:33.50446+00 | 2026-12-12 04:02:34.915832+00
+
+# ---------------- ASSERTIONS, each one a separate quotable claim ----------------
+# 1. the TELEMETRY stream still EXISTS and has the SAME created timestamp
+#      before: "created": "2026-12-11T04:22:48.354209497Z"
+#      after : "created": "2026-12-11T04:22:48.354209497Z"
+# 2. first_seq UNCHANGED (nothing was discarded off the front of the buffer)
+#      before: 1   after: 1
+# 3. last_seq ADVANCED (publishing resumed and the stream kept growing)
+#      before: 175212   after: 175779
+# 4. the DURABLE consumer `processor` still exists with the same created timestamp
+#      before: "created": "2026-12-12T02:32:19.762769615Z"
+#      after : "created": "2026-12-12T02:32:19.762967949Z"
+# 5. num_subjects still 50 (one subject per vehicle): 50
+# 6. the SAME PersistentVolume came back
+#      before: pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   after: pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73
+# 7. sim-car container restarts: before=0 after=0  (MUST be 0 -- a sim buffers, it does not crash)
+# 8. readings: before=3504440 after=3533440 delta=29000
+
+
+# ============================================================
+# THE NO-GAP PROOF: per-second histogram keyed on the READING timestamp ts, NOT on insert time. During a broker outage ingest refuses the data outright, so the sims hold it and resend; the readings keep their original ts, and continuity here is the proof the device-side buffer did its job.
+# at: 2026-12-12T04:02:35Z
+# ============================================================
+# window: ts >= 2026-12-12 04:00:37+00  AND ts < 2026-12-12 04:02:34+00
+ 2026-12-12 04:00:37+00 |   500
+ 2026-12-12 04:00:38+00 |   500
+ 2026-12-12 04:00:39+00 |   500
+ 2026-12-12 04:00:40+00 |   500
+ 2026-12-12 04:00:41+00 |   500
+ 2026-12-12 04:00:42+00 |   500
+ 2026-12-12 04:00:43+00 |   500
+ 2026-12-12 04:00:44+00 |   500
+ 2026-12-12 04:00:45+00 |   500
+ 2026-12-12 04:00:46+00 |   500
+ 2026-12-12 04:00:47+00 |   500
+ 2026-12-12 04:00:48+00 |   500
+ 2026-12-12 04:00:49+00 |   500
+ 2026-12-12 04:00:50+00 |   490
+ 2026-12-12 04:00:51+00 |   500
+ 2026-12-12 04:00:52+00 |   500
+ 2026-12-12 04:00:53+00 |   500
+ 2026-12-12 04:00:54+00 |   500
+ 2026-12-12 04:00:55+00 |   500
+ 2026-12-12 04:00:56+00 |   500
+ 2026-12-12 04:00:57+00 |   500
+ 2026-12-12 04:00:58+00 |   500
+ 2026-12-12 04:00:59+00 |   500
+ 2026-12-12 04:01:00+00 |   490
+ 2026-12-12 04:01:01+00 |   500
+ 2026-12-12 04:01:02+00 |   500
+ 2026-12-12 04:01:03+00 |   500
+ 2026-12-12 04:01:04+00 |   500
+ 2026-12-12 04:01:05+00 |   500
+ 2026-12-12 04:01:06+00 |   500
+ 2026-12-12 04:01:07+00 |   500
+ 2026-12-12 04:01:08+00 |   500
+ 2026-12-12 04:01:09+00 |   500
+ 2026-12-12 04:01:10+00 |   500
+ 2026-12-12 04:01:11+00 |   490
+ 2026-12-12 04:01:12+00 |   500
+ 2026-12-12 04:01:13+00 |   500
+ 2026-12-12 04:01:14+00 |   500
+ 2026-12-12 04:01:15+00 |   500
+ 2026-12-12 04:01:16+00 |   500
+ 2026-12-12 04:01:17+00 |   500
+ 2026-12-12 04:01:18+00 |   500
+ 2026-12-12 04:01:19+00 |   500
+ 2026-12-12 04:01:20+00 |   500
+ 2026-12-12 04:01:21+00 |   500
+ 2026-12-12 04:01:22+00 |   500
+ 2026-12-12 04:01:23+00 |   500
+ 2026-12-12 04:01:24+00 |   500
+ 2026-12-12 04:01:25+00 |   500
+ 2026-12-12 04:01:26+00 |   500
+ 2026-12-12 04:01:27+00 |   500
+ 2026-12-12 04:01:28+00 |   500
+ 2026-12-12 04:01:29+00 |   500
+ 2026-12-12 04:01:30+00 |   500
+ 2026-12-12 04:01:31+00 |   500
+ 2026-12-12 04:01:32+00 |   500
+ 2026-12-12 04:01:33+00 |   500
+ 2026-12-12 04:01:34+00 |   500
+ 2026-12-12 04:01:35+00 |   500
+ 2026-12-12 04:01:36+00 |   500
+ 2026-12-12 04:01:37+00 |   500
+ 2026-12-12 04:01:38+00 |   500
+ 2026-12-12 04:01:39+00 |   500
+ 2026-12-12 04:01:40+00 |   500
+ 2026-12-12 04:01:41+00 |   500
+ 2026-12-12 04:01:42+00 |   500
+ 2026-12-12 04:01:43+00 |   500
+ 2026-12-12 04:01:44+00 |   500
+ 2026-12-12 04:01:45+00 |   500
+ 2026-12-12 04:01:46+00 |   500
+ 2026-12-12 04:01:47+00 |   500
+ 2026-12-12 04:01:48+00 |   500
+ 2026-12-12 04:01:49+00 |   500
+ 2026-12-12 04:01:50+00 |   500
+ 2026-12-12 04:01:51+00 |   500
+ 2026-12-12 04:01:52+00 |   500
+ 2026-12-12 04:01:53+00 |   500
+ 2026-12-12 04:01:54+00 |   500
+ 2026-12-12 04:01:55+00 |   500
+ 2026-12-12 04:01:56+00 |   500
+ 2026-12-12 04:01:57+00 |   500
+ 2026-12-12 04:01:58+00 |   500
+ 2026-12-12 04:01:59+00 |   500
+ 2026-12-12 04:02:00+00 |   500
+ 2026-12-12 04:02:01+00 |   500
+ 2026-12-12 04:02:02+00 |   500
+ 2026-12-12 04:02:03+00 |   490
+ 2026-12-12 04:02:04+00 |   500
+ 2026-12-12 04:02:05+00 |   500
+ 2026-12-12 04:02:06+00 |   500
+ 2026-12-12 04:02:07+00 |   500
+ 2026-12-12 04:02:08+00 |   500
+ 2026-12-12 04:02:09+00 |   500
+ 2026-12-12 04:02:10+00 |   500
+ 2026-12-12 04:02:11+00 |   500
+ 2026-12-12 04:02:12+00 |   490
+ 2026-12-12 04:02:13+00 |   500
+ 2026-12-12 04:02:14+00 |   490
+ 2026-12-12 04:02:15+00 |   500
+ 2026-12-12 04:02:16+00 |   500
+ 2026-12-12 04:02:17+00 |   500
+ 2026-12-12 04:02:18+00 |   500
+ 2026-12-12 04:02:19+00 |   500
+ 2026-12-12 04:02:20+00 |   500
+ 2026-12-12 04:02:21+00 |   500
+ 2026-12-12 04:02:22+00 |   500
+ 2026-12-12 04:02:23+00 |   490
+ 2026-12-12 04:02:24+00 |   500
+ 2026-12-12 04:02:25+00 |   500
+ 2026-12-12 04:02:26+00 |   500
+ 2026-12-12 04:02:27+00 |   500
+ 2026-12-12 04:02:28+00 |   490
+ 2026-12-12 04:02:29+00 |   500
+ 2026-12-12 04:02:30+00 |   500
+ 2026-12-12 04:02:31+00 |   500
+ 2026-12-12 04:02:32+00 |   500
+ 2026-12-12 04:02:33+00 |   440
+
+# --- histogram verdict (data passed as a FILE ARGUMENT, never on stdin beside a heredoc) ---
+# window length        : 117 s
+# seconds EXPECTED     : 117
+# distinct seconds seen: 117
+# seconds MISSING      : 0
+# rows/sec min         : 440
+# rows/sec max         : 500
+# rows/sec mean        : 498.8
+# seconds below 490    : 1
+#   2026-12-12T04:02:33+00:00 -> 440
+# NO MISSING SECONDS across the broker outage.
+# REMINDER: the LAST second of the window is the second the query itself ran
+# in and is always short; re-query it before reporting it as a dip. 490 = 500
+# - 10 is the sims' own sub-1 Hz cadence (see 16-selfheal-processor.txt).
+# persistence 4b capture finished: 2026-12-12T04:02:36Z
+
+# ============================================================
+# FOLLOW-UP VERIFICATION AND TWO PRECISIONS, run immediately after the capture.
+# ============================================================
+#
+# V1. The one second below 490 -- 2026-12-12 04:02:33+00 at 440 -- was the
+#     window's LAST second, i.e. the second the histogram query itself ran in.
+#     Re-queried afterwards:
+#       04:02:30 | 500   04:02:31 | 500   04:02:32 | 500   04:02:33 | 500
+#       04:02:34 | 500   04:02:35 | 500   04:02:36 | 500   04:02:37 | 500
+#     440 became 500. ZERO ROWS LOST across the broker outage. This is now the
+#     third time the last-second artefact has appeared; it is a property of the
+#     measurement, not of the system.
+#
+# V2. PRECISION ON ASSERTION 4, so the report does not overclaim. The durable
+#     consumer `processor` survived -- same name, same durable_name, same
+#     stream -- but its `created` timestamp is not byte-identical:
+#       before 2026-12-12T02:32:19.762769615Z
+#       after  2026-12-12T02:32:19.762967949Z
+#     The two differ by 198 microseconds, i.e. the same wall-clock instant
+#     re-serialised from the consumer state that nats-server recovered off the
+#     filestore on /data. It is NOT a new consumer: a recreated durable would
+#     carry a creation time from AFTER the restart (04:0xZ), and would also have
+#     reset its sequences. The correct claim is "the durable consumer was
+#     recovered from disk with its original creation instant", not "the
+#     timestamp is identical to the nanosecond". Anyone diffing these strings
+#     mechanically will see a difference; this note is why it is not a failure.
+#
+# V3. THE 503 TRIANGULATION AGREES EXACTLY, which is what makes the number
+#     trustworthy:
+#       ingest-api counter  ingest_requests_total{status="503"}  b4q24 = 24, kq6p9 = 19   -> 43
+#       Envoy, same pods    envoy_http_downstream_rq_xx{envoy_response_code_class="5",
+#                           envoy_http_conn_manager_prefix="telemetry"}  = 24 and 19      -> 43
+#       log strings         "jetstream not connected" + "publish failed"                  -> 43
+#     Three independent sources, same figure. And
+#     envoy_cluster_upstream_rq_pending_overflow has no non-zero series on any
+#     pod, so NONE of the 43 was an Envoy circuit-breaker 503 -- every one was
+#     the application's own deliberate "telemetry buffer unavailable" + Retry-After
+#     (services/ingest-api/app/main.py:517-527). That is the contracted
+#     behaviour firing exactly when it should.
+#     The two pods with zero 503s (5wm5k and zrg9t) are the two that serve no
+#     traffic at all -- the connection-pinning finding recorded in
+#     14-scale-summary.txt finding 7 and 18-selfheal-summary.txt. They answered
+#     no requests, so they refused none.
+#
+# V4. num_redelivered STAYED 0 AGAIN, and the reason is now firmly established
+#     rather than guessed: both outages in this step were shorter than the
+#     consumer ack_wait of 30 s (timescaledb-0 came back in 10 s, nats-0 in 8 s),
+#     so no in-flight message ever aged past its acknowledgement deadline and
+#     the server had nothing to replay. JetStream's REPLAY path therefore
+#     remains UNTESTED on FABRIC across every experiment in this report. What IS
+#     established, three times over, is the outcome replay exists to guarantee:
+#     not one reading was lost, and not one second is missing from the timeline.
+#     Note the two outages fail to test replay for DIFFERENT reasons: during the
+#     database outage the processor could not commit but messages stayed in the
+#     stream unacked for only ~10 s; during the broker outage there was no
+#     stream to redeliver from at all, and the buffering happened one tier
+#     further out, in the devices.

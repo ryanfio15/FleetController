@@ -1,0 +1,312 @@
+# FABRIC scaling stage: 25 simulated vehicles
+# captured: 2026-12-12T03:25:40Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# how scaled: `KUBECONFIG=deploy/fabric/kubeconfig ./fc.sh k8s-scale 25` from the repo root,
+#   exit 0, output "statefulset.apps/sim-car scaled / Running 25 simulated vehicles".
+#   fc.sh was used rather than raw kubectl deliberately: it is the documented
+#   operator path and it is what enforces require_fleet_size (fc.sh:119), whose
+#   cap of 50 comes from db/migrations/003_vehicle_ids_ordinal.sql.
+# hold before capture: 180 s
+# NOTE: raw verbatim stdout follows under each ==== banner. Do not reformat;
+#   docs/report/build_report.py quotes these numbers.
+
+
+# ============================================================
+# StatefulSet readiness
+# command: kubectl -n fleet get statefulset/sim-car -o wide
+# at: 2026-12-12T03:28:40Z
+# ============================================================
+NAME      READY   AGE   CONTAINERS    IMAGES
+sim-car   25/25   23h   vehicle-sim   ghcr.io/ryanfio15/fleetcontroller/vehicle-sim:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f
+
+
+# ============================================================
+# Pod placement (sorted). sim-car MUST be on worker-1/worker-2 only -- placement.yaml:91 tier=pipeline
+# command: kubectl -n fleet get pods -o wide | sort
+# at: 2026-12-12T03:28:40Z
+# ============================================================
+NAME                          READY   STATUS      RESTARTS   AGE     IP           NODE       NOMINATED NODE   READINESS GATES
+fleet-api-6cbbc99686-9kcjh    1/1     Running     0          56m     10.42.3.21   worker-2   <none>           <none>
+fleet-api-6cbbc99686-kchgb    1/1     Running     0          56m     10.42.2.22   worker-1   <none>           <none>
+grafana-b8ddb67f8-v9sxs       1/1     Running     0          56m     10.42.3.22   worker-2   <none>           <none>
+ingest-55b74645df-5wm5k       2/2     Running     0          56m     10.42.1.10   edge-1     <none>           <none>
+ingest-55b74645df-b4q24       2/2     Running     0          56m     10.42.1.12   edge-1     <none>           <none>
+ingest-55b74645df-kq6p9       2/2     Running     0          56m     10.42.1.13   edge-1     <none>           <none>
+ingest-55b74645df-vdn9t       2/2     Running     0          56m     10.42.1.11   edge-1     <none>           <none>
+migrate-f6mtb                 0/1     Completed   0          56m     10.42.5.14   state-1    <none>           <none>
+nats-0                        1/1     Running     0          23h     10.42.2.9    worker-1   <none>           <none>
+pg-backup-29950757-f6rvn      0/1     Completed   0          11m     10.42.3.30   worker-2   <none>           <none>
+processor-f88699d5d-d246f     1/1     Running     0          56m     10.42.3.23   worker-2   <none>           <none>
+prometheus-7c4749f657-cdqkb   0/1     Pending     0          23h     <none>       <none>     <none>           <none>
+sim-car-0                     1/1     Running     0          56m     10.42.3.27   worker-2   <none>           <none>
+sim-car-1                     1/1     Running     0          56m     10.42.2.21   worker-1   <none>           <none>
+sim-car-10                    1/1     Running     0          3m5s    10.42.2.29   worker-1   <none>           <none>
+sim-car-11                    1/1     Running     0          3m5s    10.42.2.27   worker-1   <none>           <none>
+sim-car-12                    1/1     Running     0          3m5s    10.42.3.40   worker-2   <none>           <none>
+sim-car-13                    1/1     Running     0          3m5s    10.42.3.39   worker-2   <none>           <none>
+sim-car-14                    1/1     Running     0          3m5s    10.42.3.38   worker-2   <none>           <none>
+sim-car-15                    1/1     Running     0          3m5s    10.42.3.41   worker-2   <none>           <none>
+sim-car-16                    1/1     Running     0          3m5s    10.42.3.36   worker-2   <none>           <none>
+sim-car-17                    1/1     Running     0          3m5s    10.42.2.30   worker-1   <none>           <none>
+sim-car-18                    1/1     Running     0          3m5s    10.42.3.42   worker-2   <none>           <none>
+sim-car-19                    1/1     Running     0          3m5s    10.42.2.33   worker-1   <none>           <none>
+sim-car-2                     1/1     Running     0          56m     10.42.2.18   worker-1   <none>           <none>
+sim-car-20                    1/1     Running     0          3m5s    10.42.2.28   worker-1   <none>           <none>
+sim-car-21                    1/1     Running     0          3m5s    10.42.3.37   worker-2   <none>           <none>
+sim-car-22                    1/1     Running     0          3m5s    10.42.3.35   worker-2   <none>           <none>
+sim-car-23                    1/1     Running     0          3m5s    10.42.2.31   worker-1   <none>           <none>
+sim-car-24                    1/1     Running     0          3m5s    10.42.2.32   worker-1   <none>           <none>
+sim-car-3                     1/1     Running     0          9m35s   10.42.3.34   worker-2   <none>           <none>
+sim-car-4                     1/1     Running     0          9m35s   10.42.3.33   worker-2   <none>           <none>
+sim-car-5                     1/1     Running     0          9m35s   10.42.2.24   worker-1   <none>           <none>
+sim-car-6                     1/1     Running     0          9m35s   10.42.3.31   worker-2   <none>           <none>
+sim-car-7                     1/1     Running     0          9m35s   10.42.2.26   worker-1   <none>           <none>
+sim-car-8                     1/1     Running     0          9m35s   10.42.2.25   worker-1   <none>           <none>
+sim-car-9                     1/1     Running     0          9m35s   10.42.3.32   worker-2   <none>           <none>
+timescaledb-0                 2/2     Running     0          23h     10.42.5.9    state-1    <none>           <none>
+web-ui-dcdd7c7f5-4s8ws        1/1     Running     0          56m     10.42.3.26   worker-2   <none>           <none>
+web-ui-dcdd7c7f5-dcxw4        1/1     Running     0          56m     10.42.2.17   worker-1   <none>           <none>
+
+
+# ============================================================
+# Any pod NOT Running/Completed (empty block below == all healthy)
+# command: kubectl -n fleet get pods --no-headers | grep -v -E 'Running|Completed'
+# at: 2026-12-12T03:28:41Z
+# ============================================================
+prometheus-7c4749f657-cdqkb   0/1   Pending     0     23h
+
+
+# ============================================================
+# Jobs and CronJobs -- pg-backup fires at 03:17 UTC and competes for the database; a Job here can depress the rows/sec below
+# command: kubectl -n fleet get job,cronjob -o wide
+# at: 2026-12-12T03:28:41Z
+# ============================================================
+NAME                           STATUS     COMPLETIONS   DURATION   AGE   CONTAINERS   IMAGES                              SELECTOR
+job.batch/migrate              Complete   1/1           3s         56m   migrate      timescale/timescaledb:2.17.2-pg16   batch.kubernetes.io/controller-uid=5702fc0f-55ab-453a-8ffb-b326a9022261
+job.batch/pg-backup-29950757   Complete   1/1           11s        11m   pg-backup    timescale/timescaledb:2.17.2-pg16   batch.kubernetes.io/controller-uid=bb390a42-e5bb-4b92-a303-111e98ad43e1
+
+NAME                      SCHEDULE     TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE   CONTAINERS   IMAGES                              SELECTOR
+cronjob.batch/pg-backup   17 3 * * *   <none>     False     0        11m             23h   pg-backup    timescale/timescaledb:2.17.2-pg16   <none>
+
+
+# ============================================================
+# Autoscalers, READING 1 of 2 (two readings because the HPA intermittently logs 'no metrics returned from resource metrics API')
+# command: kubectl -n fleet get hpa,scaledobject -o wide
+# at: 2026-12-12T03:28:42Z
+# ============================================================
+NAME                                                     REFERENCE              TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+horizontalpodautoscaler.autoscaling/ingest               Deployment/ingest      cpu: 89%/70%   2         4         4          23h
+horizontalpodautoscaler.autoscaling/keda-hpa-processor   Deployment/processor   25/500 (avg)   1         6         1          23h
+
+NAME                             SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED    TRIGGERS         AUTHENTICATIONS   AGE
+scaledobject.keda.sh/processor   apps/v1.Deployment   processor         1     6     True    True     False      Unknown   nats-jetstream                     23h
+
+
+# ============================================================
+# Autoscalers, READING 2 of 2, ~20 s later
+# command: kubectl -n fleet get hpa,scaledobject -o wide
+# at: 2026-12-12T03:29:03Z
+# ============================================================
+NAME                                                     REFERENCE              TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+horizontalpodautoscaler.autoscaling/ingest               Deployment/ingest      cpu: 91%/70%   2         4         4          23h
+horizontalpodautoscaler.autoscaling/keda-hpa-processor   Deployment/processor   21/500 (avg)   1         6         1          23h
+
+NAME                             SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED    TRIGGERS         AUTHENTICATIONS   AGE
+scaledobject.keda.sh/processor   apps/v1.Deployment   processor         1     6     True    True     False      Unknown   nats-jetstream                     23h
+
+
+# ============================================================
+# Processor replicas (KEDA target: 1 floor, 6 ceiling, lagThreshold 500 on consumer num_pending)
+# command: kubectl -n fleet get deploy/processor -o wide ; kubectl -n fleet get pods -l app.kubernetes.io/name=processor -o wide
+# at: 2026-12-12T03:29:04Z
+# ============================================================
+NAME        READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                                                                            SELECTOR
+processor   1/1     1            1           23h   processor    ghcr.io/ryanfio15/fleetcontroller/stream-processor:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f   app.kubernetes.io/name=processor
+NAME                        READY   STATUS    RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+processor-f88699d5d-d246f   1/1     Running   0          56m   10.42.3.23   worker-2   <none>           <none>
+
+
+# ============================================================
+# Ingest replicas and restarts
+# command: kubectl -n fleet get deploy/ingest -o wide ; kubectl -n fleet get pods -l app.kubernetes.io/name=ingest -o wide
+# at: 2026-12-12T03:29:05Z
+# ============================================================
+NAME     READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS         IMAGES                                                                                                                                                                                        SELECTOR
+ingest   4/4     4            4           23h   envoy,ingest-api   envoyproxy/envoy:v1.32.13@sha256:6bf0d37dd5e8eac4b37effe89a1aec4760f7f2ce860d1fd6af22147eb87a5058,ghcr.io/ryanfio15/fleetcontroller/ingest-api:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f   app.kubernetes.io/name=ingest
+NAME                      READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+ingest-55b74645df-5wm5k   2/2     Running   0          56m   10.42.1.10   edge-1   <none>           <none>
+ingest-55b74645df-b4q24   2/2     Running   0          56m   10.42.1.12   edge-1   <none>           <none>
+ingest-55b74645df-kq6p9   2/2     Running   0          56m   10.42.1.13   edge-1   <none>           <none>
+ingest-55b74645df-vdn9t   2/2     Running   0          56m   10.42.1.11   edge-1   <none>           <none>
+
+
+# ============================================================
+# JetStream state. num_pending on consumer 'processor' IS the KEDA metric. The nats CLI does not exist in nats:2.10-alpine; busybox wget against the 8222 monitoring endpoint (nats.yaml:141) is the only method that works without installing anything.
+# command: kubectl exec -n fleet nats-0 -- wget -qO- 'http://127.0.0.1:8222/jsz?streams=1&consumers=1'
+# at: 2026-12-12T03:29:06Z
+# ============================================================
+{
+  "memory": 0,
+  "storage": 221624496,
+  "reserved_memory": 0,
+  "reserved_storage": 4563402752,
+  "accounts": 1,
+  "ha_assets": 0,
+  "api": {
+    "total": 7084,
+    "errors": 12
+  },
+  "server_id": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q",
+  "now": "2026-12-12T03:29:07.725231558Z",
+  "config": {
+    "max_memory": 6242159616,
+    "max_storage": 4831838208,
+    "store_dir": "/data/jetstream",
+    "sync_interval": 120000000000
+  },
+  "streams": 2,
+  "consumers": 1,
+  "messages": 127957,
+  "bytes": 221624496,
+  "account_details": [
+    {
+      "name": "$G",
+      "id": "$G",
+      "memory": 0,
+      "storage": 221624496,
+      "reserved_memory": 18446744073709551615,
+      "reserved_storage": 18446744073709551615,
+      "accounts": 0,
+      "ha_assets": 0,
+      "api": {
+        "total": 7084,
+        "errors": 12
+      },
+      "stream_detail": [
+        {
+          "name": "TELEMETRY",
+          "created": "2026-12-11T04:22:48.354209497Z",
+          "cluster": {
+            "leader": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q"
+          },
+          "state": {
+            "messages": 127957,
+            "bytes": 221624496,
+            "first_seq": 1,
+            "first_ts": "2026-12-11T04:22:58.138493639Z",
+            "last_seq": 127957,
+            "last_ts": "2026-12-12T03:29:07.608179236Z",
+            "num_subjects": 25,
+            "consumer_count": 1
+          },
+          "consumer_detail": [
+            {
+              "stream_name": "TELEMETRY",
+              "name": "processor",
+              "created": "2026-12-12T02:32:19.762769615Z",
+              "delivered": {
+                "consumer_seq": 127956,
+                "stream_seq": 127956,
+                "last_active": "2026-12-12T03:29:07.488564283Z"
+              },
+              "ack_floor": {
+                "consumer_seq": 127943,
+                "stream_seq": 127943,
+                "last_active": "2026-12-12T03:29:07.487552052Z"
+              },
+              "num_ack_pending": 13,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 1,
+              "ts": "2026-12-12T03:29:07.725276793Z"
+            }
+          ]
+        },
+        {
+          "name": "TELEMETRY_DLQ",
+          "created": "2026-12-12T02:32:21.018090488Z",
+          "cluster": {
+            "leader": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q"
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 1
+}
+
+# ============================================================
+# Per-pod ingest outcome counters. This is the EXACT 503 measurement; a substring grep for 503 over the logs does NOT work -- it matches the digits inside a 32-hex-char batch_id and reported 4 phantom 503s at the 10-vehicle stage (see the CORRECTION block in 11-scale-10.txt). ingest_requests_total{status=...} is defined at services/ingest-api/app/main.py:38-40 and is incremented on every outcome, so status="503" absent means zero 503s. Read per pod because Prometheus is Pending on this cluster. The container has no curl and no wget (Python slim image), hence urllib.
+# command: for each ingest pod: kubectl exec ... -c ingest-api -- python -c "urllib.request.urlopen('http://127.0.0.1:9100/metrics')" | grep ingest_requests_total
+# at: 2026-12-12T03:29:07Z
+# ============================================================
+--- pod/ingest-55b74645df-5wm5k
+ingest_readings_total 0.0
+ingest_nats_connected 1.0
+--- pod/ingest-55b74645df-b4q24
+ingest_requests_total{status="202"} 932.0
+ingest_readings_total 18640.0
+ingest_nats_connected 1.0
+--- pod/ingest-55b74645df-kq6p9
+ingest_requests_total{status="202"} 1236.0
+ingest_readings_total 24720.0
+ingest_nats_connected 1.0
+--- pod/ingest-55b74645df-vdn9t
+ingest_requests_total{status="202"} 6619.0
+ingest_readings_total 132420.0
+ingest_nats_connected 1.0
+
+
+# ============================================================
+# Real-503 log probe. A genuine 503 leaves WARNING "jetstream not connected" (main.py:496) or ERROR "publish failed" (main.py:518). This counts those strings, not the number 503.
+# command: kubectl -n fleet logs -l app.kubernetes.io/name=ingest -c ingest-api --tail=3000 --since=5m | grep -cE 'jetstream not connected|publish failed'
+# at: 2026-12-12T03:29:12Z
+# ============================================================
+0
+
+
+# ============================================================
+# Ingest restart counts and container states -- a CrashLoop or OOMKill would show here
+# command: kubectl -n fleet get pods -l app.kubernetes.io/name=ingest -o custom-columns=NAME:.metadata.name,RESTARTS:.status.containerStatuses[*].restartCount,STATE:.status.containerStatuses[*].state
+# at: 2026-12-12T03:29:13Z
+# ============================================================
+NAME                      RESTARTS   READY
+ingest-55b74645df-5wm5k   0,0        true,true
+ingest-55b74645df-b4q24   0,0        true,true
+ingest-55b74645df-kq6p9   0,0        true,true
+ingest-55b74645df-vdn9t   0,0        true,true
+
+
+# ============================================================
+# Row-rate window, sample T0. Rate is derived from the database's own now(), NEVER from the shell's sleep -- two kubectl exec round-trips add ~1 s. There is no postgres role named 'postgres'; $POSTGRES_USER/$POSTGRES_DB come from the container env.
+# command: kubectl exec -n fleet timescaledb-0 -c timescaledb -- psql -U $POSTGRES_USER -d $POSTGRES_DB -t -c 'SELECT count(*), max(ts), now() FROM readings;'
+# at: 2026-12-12T03:29:14Z
+# ============================================================
+ 2560800 | 2026-12-12 03:29:14.100825+00 | 2026-12-12 03:29:15.713911+00
+
+
+# ============================================================
+# Row-rate window, sample T1 (nominally 60 s later)
+# command: same psql command
+# at: 2026-12-12T03:30:15Z
+# ============================================================
+ 2576080 | 2026-12-12 03:30:14.820591+00 | 2026-12-12 03:30:16.82948+00
+
+
+# ARITHMETIC (agent-facing, Rule 1) for fleet size 25
+#   count T0 = 2560800 at now()=2026-12-12 03:29:15.713911+00
+#   count T1 = 2576080 at now()=2026-12-12 03:30:16.82948+00
+#   delta    = 15280 rows
+#   window   = 61.115569 s (database clock, not the shell's sleep)
+#   RATE     = 15280/61.115569 = 250.02 rows/sec = 15001 rows/min   <- QUOTE THIS
+#   FRESHNESS now() - max(ts) = 2.01 s behind, against the 5 s target in docs/TECHNICAL_PLAN.md
+# stage capture finished: 2026-12-12T03:30:17Z

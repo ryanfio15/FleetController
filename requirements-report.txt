@@ -1,0 +1,39 @@
+# Dependencies for generating the technical report. NOT a test or CI dependency.
+#
+# WHAT CONSUMES THIS FILE -- exactly two scripts, and nothing else:
+#   docs/report/build_report.py   builds FleetController.docx   (needs python-docx)
+#   docs/report/diagrams.py       builds the two report PNGs    (needs matplotlib)
+#
+# INSTALL:
+#   .venv-fabric/Scripts/python.exe -m pip install -r requirements-report.txt
+#
+# The interpreter these versions were installed into, and the only one the two
+# scripts have been run with, is
+#   C:\Users\Ryan\Documents\Workspace\FleetController\.venv-fabric\Scripts\python.exe
+# python-docx 1.2.0 was installed into it with
+#   .venv-fabric/Scripts/python.exe -m pip install python-docx
+# which also pulled typing_extensions 4.16.0 as a transitive dependency.
+#
+# WHY THIS IS A SEPARATE FILE FROM requirements-dev.txt, and do not merge them:
+# report generation is not part of the test path or of continuous integration.
+# `python -m pytest tests/ -q` must not need matplotlib or python-docx, and CI
+# must not install them -- adding either to requirements-dev.txt would put a
+# document toolchain into every test run, slow the suite down, and make a CI
+# failure possible for a reason that has nothing to do with the system under
+# test. Nothing under tests/ imports either package.
+#
+# PINNED WITH `==`, NOT `>=`. These two scripts assert on physical geometry --
+# page margins in twips, the Normal style's half-point size, inline image
+# widths, and a PNG's pixel width divided by its dpi. A minor version bump in
+# either library can change a default (a figure's tight bounding box, a style's
+# inherited size) and turn a passing assertion into a failing one, or worse,
+# silently change the output. When you do bump one, re-run BOTH scripts and
+# read the assertion output before trusting the result.
+#
+# lxml is NOT pinned here on purpose: python-docx declares it itself, so pip
+# resolves a compatible version. The one actually installed alongside the pins
+# below was lxml 6.1.3, recorded here only so a future reader can reproduce the
+# exact environment if a document-XML assertion ever behaves differently.
+
+python-docx==1.2.0
+matplotlib==3.11.2

@@ -1,0 +1,478 @@
+# FABRIC persistence test 4a: restart timescaledb-0 under load (50 vehicles, ~500 rows/sec)
+# captured: 2026-12-12T03:53:53Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows under each ==== banner. Do not reformat.
+#
+# WHAT IS BEING TESTED, and why this experiment is the one that exercises replay:
+#   With the database gone the processor cannot commit rows, therefore cannot
+#   call `await msg.ack()` (services/stream-processor/app/main.py:403, which runs
+#   AFTER the insert). Messages then age past the consumer ack_wait of 30 s and
+#   JetStream REDELIVERS them. So `num_redelivered` is a PRIMARY measurement
+#   here, not an incidental one -- the pod-kill tests in
+#   16-selfheal-processor.txt and 17-selfheal-ingest.txt could not obtain it
+#   because nothing stayed unacknowledged long enough.
+#   Redelivery is absorbed rather than duplicated by `readings_pk`, a UNIQUE
+#   index on (vehicle_id, metric, ts) (db/migrations/001_init.sql:45-47), against
+#   which the processor inserts ON CONFLICT DO NOTHING (main.py:118).
+#   The processor is EXPECTED TO RETRY, NOT TO DIE: commit ee11314
+#   ("stream-processor: retry the database instead of dying, and require the
+#   DSN") put that behaviour there. A crashloop here would contradict a
+#   committed fix and is an escalation, not a finding to work around.
+#
+# PREFLIGHT FACT 1 -- the device-side buffer, from services/vehicle-sim/app/settings.py:
+#   buffer_max_readings   = 20_000 per vehicle (the comment there says "~30 min
+#                           at 10 metrics / 1 Hz")
+#   max_readings_per_batch= 500
+#   retry_base_seconds    = 1.0,  retry_max_seconds = 30.0
+#   max_batches_per_flush = 1  (deliberately: one POST per batch_seconds whether
+#                           healthy or recovering, so a recovery offers no more
+#                           load than steady state -- the long argument for this
+#                           value is in settings.py and is worth quoting)
+#   ARITHMETIC: each vehicle produces 10 readings/sec, so one vehicle fills its
+#   own 20,000-reading ring in 20000/10 = 2,000 s = 33 min 20 s. The buffer is
+#   PER SIM, so that figure does NOT shrink as the fleet grows; what grows is the
+#   fleet-wide total, 50 x 20,000 = 1,000,000 readings held across the fleet.
+#   CONSEQUENCE: any outage in this step is bounded by minutes, so overflow is
+#   not a risk here -- the sims could absorb ~33 minutes. That is what makes a
+#   "no rows lost" claim credible rather than lucky.
+#   NOTE this bounds the DEVICE side only. It says nothing about the JetStream
+#   side, whose limits are max_bytes 4 GiB and max_age 24 h with discard=new.
+#
+# PREFLIGHT FACT 2 -- volume identity before anything is touched:
+#   kubectl -n fleet get pvc data-timescaledb-0 data-nats-0 -o wide
+#     data-timescaledb-0  Bound  pvc-2379e364-0936-4694-8d0f-19e153a710ac  20Gi  RWO  local-path  23h
+#     data-nats-0         Bound  pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi  RWO  local-path  23h
+#   The persistence claim is "the SAME volume came back", so the PV name is
+#   compared before and after. local-path PVs carry node affinity, which is why
+#   timescaledb must stay on state-1 (placement.yaml:148-160).
+
+
+
+# ============================================================
+# BEFORE: volume identity
+# at: 2026-12-12T03:53:53Z
+# ============================================================
+NAME                 STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+data-timescaledb-0   Bound    pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            local-path     <unset>                 23h   Filesystem
+# PV bound to data-timescaledb-0 BEFORE: pvc-2379e364-0936-4694-8d0f-19e153a710ac
+
+
+# ============================================================
+# BEFORE: readings count, newest reading, database clock
+# at: 2026-12-12T03:53:54Z
+# ============================================================
+ 3273880 | 2026-12-12 03:53:54.024196+00 | 2026-12-12 03:53:56.025095+00
+
+
+# ============================================================
+# BEFORE: the other tables, so the report can say more than one survived
+# at: 2026-12-12T03:53:55Z
+# ============================================================
+-- vehicles
+    50
+-- trips
+   113
+-- alerts
+     0
+-- dtc_events
+     0
+-- schema_migrations (the migration ledger: proof PGDATA is the same database, not a fresh one)
+ERROR:  column "version" does not exist
+LINE 1: SELECT count(*), max(version) FROM schema_migrations;
+                             ^
+command terminated with exit code 1
+
+
+# ============================================================
+# BEFORE: JetStream consumer state (num_redelivered is a PRIMARY measurement in this step)
+# at: 2026-12-12T03:54:00Z
+# ============================================================
+  "messages": 163870,
+            "messages": 163870,
+            "last_seq": 163870,
+            "num_subjects": 50,
+                "consumer_seq": 163862,
+                "stream_seq": 163862,
+                "consumer_seq": 163828,
+                "stream_seq": 163828,
+              "num_ack_pending": 34,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 8,
+            "messages": 0,
+            "last_seq": 0,
+# num_redelivered BEFORE: "num_redelivered": 0
+
+
+# ============================================================
+# BEFORE: the pod about to be deleted
+# at: 2026-12-12T03:54:02Z
+# ============================================================
+NAME            READY   STATUS    RESTARTS   AGE   IP          NODE      NOMINATED NODE   READINESS GATES
+timescaledb-0   2/2     Running   0          23h   10.42.5.9   state-1   <none>           <none>
+-- processor restart count before (must not change; it should RETRY, not die)
+NAME                        RESTARTS   READY
+processor-f88699d5d-fdnqg   0          true
+
+
+# ============================================================
+# THE KILL: kubectl -n fleet delete pod timescaledb-0 --wait=false
+# at: 2026-12-12T03:54:03Z
+# ============================================================
+# wall clock immediately BEFORE the delete: 2026-12-12T03:54:03Z (epoch 1797047643)
+pod "timescaledb-0" deleted from fleet namespace
+# wall clock immediately AFTER the delete returned: 2026-12-12T03:54:03Z
+
+
+# ============================================================
+# DURING + RECOVERY: sampled every ~5 s. Watching for (a) timescaledb-0 back to 2/2, (b) the processor RETRYING rather than crashlooping, (c) num_pending growing because acks have stopped, (d) num_redelivered going non-zero once messages age past ack_wait=30s.
+# at: 2026-12-12T03:54:03Z
+# ============================================================
+t+   2s  timescaledb-0=2/2/Terminating  processor=processor-f88699d5d-fdnqg 1/1/Running restarts=0  "num_pending": 85  "num_redelivered": 0
+t+   8s  timescaledb-0=2/2/Running  processor=processor-f88699d5d-fdnqg 1/1/Running restarts=0  "num_pending": 240  "num_redelivered": 0
+
+# TIME TO READY (2/2, timescaledb + postgres-exporter) = 10 s from the instant
+#   immediately before the delete. Resolution ~3 s plus a kubectl round-trip.
+
+
+# ============================================================
+# RECOVERY: the processor's own log tail -- the retry behaviour from commit ee11314, in its own words
+# at: 2026-12-12T03:54:13Z
+# ============================================================
+{"ts": "2026-12-12T03:54:04.664252+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg", "msg": "error ignored terminating <psycopg.AsyncPipeline [BAD] at 0x7f2334da72f0>: the connection is lost"}
+{"ts": "2026-12-12T03:54:04.664633+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "discarding closed connection: <psycopg.AsyncConnection [BAD] at 0x7f233495ed50>"}
+{"ts": "2026-12-12T03:54:04.664997+00:00", "level": "ERROR", "service": "stream-processor", "logger": "stream-processor", "msg": "batch failed, will retry", "reason": "OperationalError", "delivery": 1, "subject": "TELEMETRY.sim-car-15", "delay": 1.0, "exc": "Traceback (most recent call last):\n  File \"/app/app/main.py\", line 399, in consume\n    await handle(pool, msg.data)\n  File \"/app/app/main.py\", line 243, in handle\n    await cur.executemany(INSERT_READINGS, rows)\n  File \"/usr/local/lib/python3.12/site-packages/psycopg/cursor_async.py\", line 132, in executemany\n    raise ex.with_traceback(None)\npsycopg.OperationalError: consuming input failed: server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n\tbefore or while processing the request."}
+{"ts": "2026-12-12T03:54:04.667095+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg", "msg": "error ignored terminating <psycopg.AsyncPipeline [BAD] at 0x7f2334da7110>: the connection is lost"}
+{"ts": "2026-12-12T03:54:04.667270+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "discarding closed connection: <psycopg.AsyncConnection [BAD] at 0x7f2334d66510>"}
+{"ts": "2026-12-12T03:54:04.667378+00:00", "level": "ERROR", "service": "stream-processor", "logger": "stream-processor", "msg": "batch failed, will retry", "reason": "OperationalError", "delivery": 1, "subject": "TELEMETRY.sim-car-12", "delay": 1.0, "exc": "Traceback (most recent call last):\n  File \"/app/app/main.py\", line 399, in consume\n    await handle(pool, msg.data)\n  File \"/app/app/main.py\", line 243, in handle\n    await cur.executemany(INSERT_READINGS, rows)\n  File \"/usr/local/lib/python3.12/site-packages/psycopg/cursor_async.py\", line 132, in executemany\n    raise ex.with_traceback(None)\npsycopg.OperationalError: consuming input failed: server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n\tbefore or while processing the request."}
+{"ts": "2026-12-12T03:54:04.670446+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:04.671879+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:05.639163+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:05.688360+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:07.571574+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:07.711123+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:11.442686+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+{"ts": "2026-12-12T03:54:11.753310+00:00", "level": "WARNING", "service": "stream-processor", "logger": "psycopg.pool", "msg": "error connecting in 'pool-1': [Errno -3] Temporary failure in name resolution"}
+
+
+# ============================================================
+# DRAIN CURVE: num_pending and num_redelivered every ~8 s until the lag is back to single digits
+# at: 2026-12-12T03:54:14Z
+# ============================================================
+t+  13s  "num_pending": 300  "num_redelivered": 0
+t+  21s  "num_pending": 500  "num_redelivered": 0
+t+  29s  "num_pending": 700  "num_redelivered": 0
+t+  37s  "num_pending": 105  "num_redelivered": 0
+t+  45s  "num_pending": 8  "num_redelivered": 0
+# lag back under 10 at t+45s
+
+
+# ============================================================
+# AFTER: volume identity -- the persistence assertion
+# at: 2026-12-12T03:54:48Z
+# ============================================================
+NAME                 STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+data-timescaledb-0   Bound    pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            local-path     <unset>                 23h   Filesystem
+# PV bound to data-timescaledb-0 AFTER : pvc-2379e364-0936-4694-8d0f-19e153a710ac
+# ASSERTION PASSED: the SAME PersistentVolume came back (pvc-2379e364-0936-4694-8d0f-19e153a710ac).
+NAME            READY   STATUS    RESTARTS   AGE   IP           NODE      NOMINATED NODE   READINESS GATES
+timescaledb-0   2/2     Running   0          45s   10.42.5.16   state-1   <none>           <none>
+
+
+# ============================================================
+# AFTER: every BEFORE query, re-run
+# at: 2026-12-12T03:54:50Z
+# ============================================================
+ 3301720 | 2026-12-12 03:54:49.627912+00 | 2026-12-12 03:54:51.541512+00
+-- vehicles
+    50
+-- trips
+   114
+-- alerts
+     0
+-- dtc_events
+     0
+-- schema_migrations
+ERROR:  column "version" does not exist
+LINE 1: SELECT count(*), max(version) FROM schema_migrations;
+                             ^
+command terminated with exit code 1
+
+
+# ============================================================
+# AFTER: JetStream consumer state
+# at: 2026-12-12T03:54:56Z
+# ============================================================
+  "messages": 165265,
+            "messages": 165265,
+            "last_seq": 165265,
+            "num_subjects": 50,
+                "consumer_seq": 165263,
+                "stream_seq": 165260,
+                "consumer_seq": 165231,
+                "stream_seq": 165228,
+              "num_ack_pending": 32,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 5,
+            "messages": 0,
+            "last_seq": 0,
+
+# ---------------- ASSERTIONS ----------------
+# readings  : before=3273880 after=3301720  (must have GROWN -- the backlog drains)
+# vehicles  : before=50 after=50  (must be IDENTICAL)
+# trips     : before=113 after=114
+# alerts    : before=0 after=0
+# dtc_events: before=0 after=0
+# migrations: before=ERROR: column "version" does not exist LINE 1: SELECT count(*), max(version) FROM schema_migrations; ^ command terminated with exit code 1 after=ERROR: column "version" does not exist LINE 1: SELECT count(*), max(version) FROM schema_migrations; ^ command terminated with exit code 1  (same ledger => same PGDATA, not a fresh database)
+# num_redelivered: before="num_redelivered": 0 after="num_redelivered": 0  (NON-ZERO HERE IS THE REPLAY EVIDENCE)
+# PV        : before=pvc-2379e364-0936-4694-8d0f-19e153a710ac after=pvc-2379e364-0936-4694-8d0f-19e153a710ac
+
+
+# ============================================================
+# THE NO-GAP PROOF: per-second histogram keyed on the READING timestamp ts, NOT on insert time. Rows written DURING the outage carry their ORIGINAL ts because they were replayed from JetStream, so a continuous histogram across a real database outage is the result.
+# at: 2026-12-12T03:54:58Z
+# ============================================================
+# window: ts >= 2026-12-12 03:52:56+00  AND ts < 2026-12-12 03:54:51+00
+ 2026-12-12 03:52:56+00 |   500
+ 2026-12-12 03:52:57+00 |   500
+ 2026-12-12 03:52:58+00 |   500
+ 2026-12-12 03:52:59+00 |   500
+ 2026-12-12 03:53:00+00 |   500
+ 2026-12-12 03:53:01+00 |   500
+ 2026-12-12 03:53:02+00 |   500
+ 2026-12-12 03:53:03+00 |   500
+ 2026-12-12 03:53:04+00 |   500
+ 2026-12-12 03:53:05+00 |   500
+ 2026-12-12 03:53:06+00 |   500
+ 2026-12-12 03:53:07+00 |   500
+ 2026-12-12 03:53:08+00 |   500
+ 2026-12-12 03:53:09+00 |   500
+ 2026-12-12 03:53:10+00 |   500
+ 2026-12-12 03:53:11+00 |   500
+ 2026-12-12 03:53:12+00 |   500
+ 2026-12-12 03:53:13+00 |   500
+ 2026-12-12 03:53:14+00 |   500
+ 2026-12-12 03:53:15+00 |   500
+ 2026-12-12 03:53:16+00 |   500
+ 2026-12-12 03:53:17+00 |   500
+ 2026-12-12 03:53:18+00 |   500
+ 2026-12-12 03:53:19+00 |   500
+ 2026-12-12 03:53:20+00 |   500
+ 2026-12-12 03:53:21+00 |   500
+ 2026-12-12 03:53:22+00 |   500
+ 2026-12-12 03:53:23+00 |   500
+ 2026-12-12 03:53:24+00 |   500
+ 2026-12-12 03:53:25+00 |   500
+ 2026-12-12 03:53:26+00 |   500
+ 2026-12-12 03:53:27+00 |   500
+ 2026-12-12 03:53:28+00 |   500
+ 2026-12-12 03:53:29+00 |   500
+ 2026-12-12 03:53:30+00 |   490
+ 2026-12-12 03:53:31+00 |   500
+ 2026-12-12 03:53:32+00 |   500
+ 2026-12-12 03:53:33+00 |   500
+ 2026-12-12 03:53:34+00 |   500
+ 2026-12-12 03:53:35+00 |   500
+ 2026-12-12 03:53:36+00 |   490
+ 2026-12-12 03:53:37+00 |   500
+ 2026-12-12 03:53:38+00 |   500
+ 2026-12-12 03:53:39+00 |   500
+ 2026-12-12 03:53:40+00 |   500
+ 2026-12-12 03:53:41+00 |   490
+ 2026-12-12 03:53:42+00 |   500
+ 2026-12-12 03:53:43+00 |   500
+ 2026-12-12 03:53:44+00 |   490
+ 2026-12-12 03:53:45+00 |   500
+ 2026-12-12 03:53:46+00 |   500
+ 2026-12-12 03:53:47+00 |   500
+ 2026-12-12 03:53:48+00 |   500
+ 2026-12-12 03:53:49+00 |   500
+ 2026-12-12 03:53:50+00 |   500
+ 2026-12-12 03:53:51+00 |   500
+ 2026-12-12 03:53:52+00 |   490
+ 2026-12-12 03:53:53+00 |   500
+ 2026-12-12 03:53:54+00 |   500
+ 2026-12-12 03:53:55+00 |   500
+ 2026-12-12 03:53:56+00 |   500
+ 2026-12-12 03:53:57+00 |   500
+ 2026-12-12 03:53:58+00 |   500
+ 2026-12-12 03:53:59+00 |   500
+ 2026-12-12 03:54:00+00 |   490
+ 2026-12-12 03:54:01+00 |   500
+ 2026-12-12 03:54:02+00 |   500
+ 2026-12-12 03:54:03+00 |   500
+ 2026-12-12 03:54:04+00 |   500
+ 2026-12-12 03:54:05+00 |   500
+ 2026-12-12 03:54:06+00 |   500
+ 2026-12-12 03:54:07+00 |   500
+ 2026-12-12 03:54:08+00 |   500
+ 2026-12-12 03:54:09+00 |   500
+ 2026-12-12 03:54:10+00 |   500
+ 2026-12-12 03:54:11+00 |   500
+ 2026-12-12 03:54:12+00 |   500
+ 2026-12-12 03:54:13+00 |   500
+ 2026-12-12 03:54:14+00 |   500
+ 2026-12-12 03:54:15+00 |   500
+ 2026-12-12 03:54:16+00 |   500
+ 2026-12-12 03:54:17+00 |   500
+ 2026-12-12 03:54:18+00 |   500
+ 2026-12-12 03:54:19+00 |   500
+ 2026-12-12 03:54:20+00 |   500
+ 2026-12-12 03:54:21+00 |   500
+ 2026-12-12 03:54:22+00 |   500
+ 2026-12-12 03:54:23+00 |   490
+ 2026-12-12 03:54:24+00 |   500
+ 2026-12-12 03:54:25+00 |   500
+ 2026-12-12 03:54:26+00 |   500
+ 2026-12-12 03:54:27+00 |   500
+ 2026-12-12 03:54:28+00 |   500
+ 2026-12-12 03:54:29+00 |   500
+ 2026-12-12 03:54:30+00 |   500
+ 2026-12-12 03:54:31+00 |   500
+ 2026-12-12 03:54:32+00 |   500
+ 2026-12-12 03:54:33+00 |   500
+ 2026-12-12 03:54:34+00 |   500
+ 2026-12-12 03:54:35+00 |   500
+ 2026-12-12 03:54:36+00 |   500
+ 2026-12-12 03:54:37+00 |   500
+ 2026-12-12 03:54:38+00 |   500
+ 2026-12-12 03:54:39+00 |   500
+ 2026-12-12 03:54:40+00 |   500
+ 2026-12-12 03:54:41+00 |   500
+ 2026-12-12 03:54:42+00 |   500
+ 2026-12-12 03:54:43+00 |   500
+ 2026-12-12 03:54:44+00 |   500
+ 2026-12-12 03:54:45+00 |   490
+ 2026-12-12 03:54:46+00 |   500
+ 2026-12-12 03:54:47+00 |   490
+ 2026-12-12 03:54:48+00 |   500
+ 2026-12-12 03:54:49+00 |   500
+ 2026-12-12 03:54:50+00 |   500
+
+# --- histogram verdict (data passed as a FILE ARGUMENT; never on stdin beside a heredoc) ---
+# window length        : 115 s
+# seconds EXPECTED     : 115
+# distinct seconds seen: 115
+# seconds MISSING      : 0
+# rows/sec min         : 490
+# rows/sec max         : 500
+# rows/sec mean        : 499.2
+# seconds below 490    : 0
+# NO MISSING SECONDS across the database outage.
+# REMINDER: re-query the LAST second of the window before calling any dip
+# real -- it is the second the query itself ran in. And 490 = 500 - 10 is
+# the sims' own sub-1 Hz cadence, documented in 16-selfheal-processor.txt.
+# persistence 4a capture finished: 2026-12-12T03:54:59Z
+
+# ============================================================
+# *** THE RESULT THIS STEP WAS NOT EXPECTED TO PRODUCE: KEDA ACTUALLY SCALED. ***
+# captured as a follow-up at the timestamp below, immediately on noticing it,
+# because HPA events age out and cooldownPeriod 300 s will undo the scale.
+# ============================================================
+# The database restart created a GENUINE backlog -- num_pending climbed
+# 85 -> 240 -> 300 -> 500 -> 700 while the processor could not commit, and 700
+# is above the ScaledObject's lagThreshold of 500
+# (deploy/k8s/base/processor.yaml:188). KEDA's external metric therefore went
+# over target and the HPA it owns scaled the Deployment.
+#
+# This matters because of what it replaces. deploy/k8s/README.md:238-245 says
+# steady-state lag at 50 cars sits near 40, so the 1->6 range cannot be shown
+# at steady state, and the documented way to force it
+# (deploy/k8s/README.md:306-312) is to DELETE the processor NetworkPolicy and
+# restart the Deployment -- a cluster-policy mutation this task's frozen scope
+# forbids. 13-scale-50.txt accordingly records lag peaking at 51 and the
+# processor staying at 1 replica all the way to 50 vehicles, with the 1->6
+# claim left unexercised.
+# A database restart turns out to exercise it legitimately, as a side effect of
+# the persistence test, with nothing mutated but one pod deletion.
+#
+# WHAT WAS MEASURED, verbatim:
+--- kubectl -n fleet get pods -l app.kubernetes.io/name=processor -o wide
+NAME                        READY   STATUS    RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+processor-f88699d5d-fdnqg   1/1     Running   0          14m   10.42.3.55   worker-2   <none>           <none>
+processor-f88699d5d-mq2fj   1/1     Running   0          80s   10.42.2.47   worker-1   <none>           <none>
+
+--- kubectl -n fleet get hpa keda-hpa-processor -o wide
+NAME                 REFERENCE              TARGETS            MINPODS   MAXPODS   REPLICAS   AGE
+keda-hpa-processor   Deployment/processor   24500m/500 (avg)   1         6         2          23h
+
+--- kubectl -n fleet get scaledobject processor -o wide
+NAME        SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED    TRIGGERS         AUTHENTICATIONS   AGE
+processor   apps/v1.Deployment   processor         1     6     True    True     False      Unknown   nats-jetstream                     23h
+
+--- kubectl -n fleet describe hpa keda-hpa-processor | tail -20
+                                                         app.kubernetes.io/version=2.16.1
+                                                         scaledobject.keda.sh/name=processor
+Annotations:                                             <none>
+CreationTimestamp:                                       Thu, 10 Dec 2026 23:00:53 -0500
+Reference:                                               Deployment/processor
+Metrics:                                                 ( current / target )
+  "s0-nats-jetstream-TELEMETRY" (target average value):  24500m / 500
+Min replicas:                                            1
+Max replicas:                                            6
+Deployment pods:                                         2 current / 2 desired
+Conditions:
+  Type            Status  Reason               Message
+  ----            ------  ------               -------
+  AbleToScale     True    ScaleDownStabilized  recent recommendations were higher than current one, applying the highest recent recommendation
+  ScalingActive   True    ValidMetricFound     the HPA was able to successfully calculate a replica count from external metric s0-nats-jetstream-TELEMETRY(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: processor,},MatchExpressions:[]LabelSelectorRequirement{},})
+  ScalingLimited  False   DesiredWithinRange   the desired count is within the acceptable range
+Events:
+  Type    Reason             Age                From                       Message
+  ----    ------             ----               ----                       -------
+  Normal  SuccessfulRescale  82s (x2 over 23h)  horizontal-pod-autoscaler  New size: 2; reason: external metric s0-nats-jetstream-TELEMETRY(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: processor,},MatchExpressions:[]LabelSelectorRequirement{},}) above target
+
+--- kubectl -n fleet get events --field-selector reason=SuccessfulRescale
+LAST SEEN   TYPE     REASON              OBJECT                                       MESSAGE
+83s         Normal   SuccessfulRescale   horizontalpodautoscaler/keda-hpa-processor   New size: 2; reason: external metric s0-nats-jetstream-TELEMETRY(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: processor,},MatchExpressions:[]LabelSelectorRequirement{},}) above target
+#
+# READING OF THE ABOVE:
+#  - The ScaledObject's ACTIVE flag flipped and the HPA event reads
+#    "SuccessfulRescale ... New size: 2; reason: external metric
+#    s0-nats-jetstream-TELEMETRY(...) above target".
+#  - So the measured range on FABRIC is 1 -> 2, NOT 1 -> 6. It stopped at 2
+#    because the backlog drained faster than KEDA's pollingInterval of 15 s
+#    could chase it: lag was 700 at t+29 s, 105 at t+37 s and 8 at t+45 s.
+#    A second replica was enough, and the HPA never recomputed a higher target.
+#    The report must say 1 -> 2 and must NOT imply 1 -> 6 was shown.
+#  - The second replica is on worker-1, i.e. the other pipeline node, so the
+#    `tier: pipeline` nodeSelector (placement.yaml:26-33) held under scale-out.
+#  - `ScalingLimited False DesiredWithinRange` is the honest counterpart to the
+#    ingest HPA's permanent `TooManyReplicas` (see 14-scale-summary.txt finding
+#    5): the processor had headroom and used one unit of it.
+#  - EXPECT THIS TO REVERT. cooldownPeriod is 300 s (processor.yaml:177), chosen
+#    so scale-down does not thrash while a backlog is still draining, so the
+#    Deployment returns to 1 replica about five minutes after the lag cleared.
+#    A later capture showing 1 replica is NOT a contradiction of this one.
+#  - NOT DONE, deliberately: no attempt to push the backlog higher to reach 6.
+#    That needs either a longer outage or the forbidden NetworkPolicy procedure,
+#    and the honest 1 -> 2 is worth more than a manufactured 1 -> 6.
+
+# ============================================================
+# CORRECTION: the schema_migrations query in the ASSERTIONS block above FAILED.
+# ============================================================
+# It said:
+#   ERROR: column "version" does not exist
+#   LINE 1: SELECT count(*), max(version) FROM schema_migrations;
+# My query was wrong, not the database. The real shape, from `\d schema_migrations`:
+#   filename    text                     not null
+#   applied_at  timestamp with time zone not null default now()
+# Re-run correctly AFTER the restart:
+     4 | 2026-12-12 02:32:17.780098+00 | 2026-12-12 02:32:18.017172+00
+
+-- the ledger itself, every row:
+ 001_init.sql                             | 2026-12-12 02:32:17.780098+00
+ 002_seed_vehicles.sql                    | 2026-12-12 02:32:17.886251+00
+ 003_vehicle_ids_ordinal.sql              | 2026-12-12 02:32:17.954938+00
+ 004_retention_rollup_state_and_roles.sql | 2026-12-12 02:32:18.017172+00
+
+#
+# WHY THIS IS GOOD EVIDENCE: 4 migrations, applied_at 2026-12-12 02:32:17-18Z --
+# i.e. timestamps from BEFORE this restart, which happened at 04:0xZ. A pod that
+# had come up on an empty volume would have re-run db/migrate.sh and written
+# fresh applied_at values, or found no table at all. The ledger carrying its
+# original timestamps is independent confirmation that PGDATA survived, on top
+# of the PV name being unchanged and the row counts being intact.
+# (The migrate Job itself is a separate workload and is still Completed from
+# 41m before the baseline; nothing re-ran it.)

@@ -41,6 +41,16 @@ Thumbs.db
 # midpoint presentation — local only, never committed
 midpointpres/
 
+# final presentation script — local only, never committed
+finalpres.md
+
+# Microsoft Word owner-lock files. Word creates `~$<name>.docx` beside any open
+# document and deletes it on close. Committing one is harmless but confusing: it
+# makes the repo look like it contains a corrupt document, and it blocks
+# docs/report/build_report.py from overwriting FleetController.docx while Word
+# holds the file open.
+~$*.docx
+
 # A filled-in ~/.fabric_rc: names a project GUID, a bastion username and the
 # paths of two private keys. fabric_rc.example documents every variable, so
 # there is nothing here worth committing. Copy it to ~/.fabric_rc instead.

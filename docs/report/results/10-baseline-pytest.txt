@@ -1,0 +1,93 @@
+# command: python -m pytest tests/ -q   (run DIRECTLY, not via ./fc.sh test)
+# captured: 2026-12-12T03:18:58Z
+# cluster:  N/A -- this is the local unit/contract suite, not a FABRIC measurement.
+# NOTE: raw verbatim stdout+stderr follows. Do not reformat.
+#
+# BASELINE RULING (Rule 1, do not re-litigate): the ONE failure below,
+#   tests/unit/test_monitoring.py::test_prometheus_is_the_only_pod_that_mounts_an_api_token
+# is PRE-EXISTING on branch review/full-audit and is NOT caused by the report
+# work in docs/report/. Its cause is that deploy/k8s/base/grafana.yaml lacks
+# `automountServiceAccountToken: false`, so the token-bearing set is
+# ["deployment/grafana", "deployment/prometheus"] where the test demands
+# ["deployment/prometheus"]. It was escalated to the human and deliberately NOT
+# fixed: the frozen scope for this task forbids editing any manifest or test.
+# Therefore the verification criterion for the report work is "UNCHANGED FROM
+# THIS BASELINE" -- 1 failed, 762 passed, 3 skipped -- and the report does not
+# claim a green suite.
+#
+# ./fc.sh test was NOT used: fc.sh sources .env with `set -a`, which exports
+# INGEST_ALLOW_INSECURE_IDENTITY=true and fails three identity tests that pass
+# here. See the "Known trap" section of CLAUDE.md.
+# PATH note: Git bash preceded WSL bash, so tests/unit/test_fc_sh.py and
+# tests/unit/test_make_ca.py both passed (they fail confusingly otherwise).
+
+........................................................................ [  9%]
+........................................................................ [ 18%]
+........................................................................ [ 28%]
+........................................................................ [ 37%]
+........................................................................ [ 47%]
+........................................................................ [ 56%]
+........................................................................ [ 65%]
+.................s...................................................... [ 75%]
+.............................................................F.......... [ 84%]
+.............................s.......................................... [ 94%]
+.............................................                            [100%]
+================================== FAILURES ===================================
+__________ test_prometheus_is_the_only_pod_that_mounts_an_api_token ___________
+
+    def test_prometheus_is_the_only_pod_that_mounts_an_api_token():
+        """The assertion that justifies the DEFERRED entry, stated as the invariant
+        B-206 actually wants.
+    
+        B-206's argument was "not one of these pods needs the Kubernetes API". One
+        now does, because `kubernetes_sd_configs` is how it finds what to scrape.
+        That is only acceptable while it stays *one*: the moment a second workload
+        mounts a token, the grant stops being scoped to the pod that was reviewed
+        for it — and B-214 notes this namespace also holds a 10-year root CA key.
+        """
+        token_bearing = []
+        for doc in _DOCS:
+            kind = re.search(r"^kind: (Deployment|StatefulSet|Job|CronJob)$", doc, re.M)
+            if not kind:
+                continue
+            parsed = _load(doc)
+            spec = parsed["spec"]
+            if kind.group(1) == "CronJob":
+                spec = spec["jobTemplate"]["spec"]
+            pod = spec["template"]["spec"]
+            if pod.get("automountServiceAccountToken") is not False:
+                token_bearing.append(
+                    f"{kind.group(1).lower()}/{parsed['metadata']['name']}"
+                )
+>       assert token_bearing == ["deployment/prometheus"], token_bearing
+E       AssertionError: ['deployment/grafana', 'deployment/prometheus']
+E       assert ['deployment/...t/prometheus'] == ['deployment/prometheus']
+E         
+E         At index 0 diff: 'deployment/grafana' != 'deployment/prometheus'
+E         Left contains one more item: 'deployment/prometheus'
+E         Use -v to get more diff
+
+tests\unit\test_monitoring.py:899: AssertionError
+============================== warnings summary ===============================
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+..\..\..\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39
+  C:\Users\Ryan\AppData\Roaming\Python\Python314\site-packages\starlette\_utils.py:39: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    return asyncio.iscoroutinefunction(obj) or (callable(obj) and asyncio.iscoroutinefunction(obj.__call__))
+
+..\..\..\AppData\Roaming\Python\Python314\site-packages\fastapi\routing.py:233
+..\..\..\AppData\Roaming\Python\Python314\site-packages\fastapi\routing.py:233
+..\..\..\AppData\Roaming\Python\Python314\site-packages\fastapi\routing.py:233
+..\..\..\AppData\Roaming\Python\Python314\site-packages\fastapi\routing.py:233
+  C:\Users\Ryan\AppData\Roaming\Python\Python314\site-packages\fastapi\routing.py:233: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    is_coroutine = asyncio.iscoroutinefunction(dependant.call)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/unit/test_monitoring.py::test_prometheus_is_the_only_pod_that_mounts_an_api_token
+1 failed, 762 passed, 3 skipped, 12 warnings in 15.33s

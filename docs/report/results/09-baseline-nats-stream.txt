@@ -1,0 +1,180 @@
+# command: kubectl exec -n fleet nats-0 -- wget -qO- "http://127.0.0.1:8222/jsz?streams=1&consumers=1&config=1"
+# captured: 2026-12-12T03:15:05Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat; docs/report/build_report.py quotes these numbers.
+#
+# METHOD NOTE (Rule 1 -- do not re-derive this):
+#   The `nats` CLI is NOT available. deploy/k8s/base/nats.yaml:268 runs
+#   image nats:2.10-alpine, which ships nats-server only; `command -v nats`
+#   inside nats-0 returns nothing (NO_NATS_CLI). There is no nats-box pod in
+#   any namespace. Nothing was installed to work around this.
+#   What DOES work is the HTTP monitoring endpoint, port 8222, declared in
+#   deploy/k8s/base/nats.yaml:141 (`http_port: 8222`) and exposed by the nats
+#   Service. busybox wget is present at /usr/bin/wget; curl is not.
+#   The endpoint is unauthenticated by design -- nats-server cannot
+#   authenticate it -- which is why networkpolicy.yaml fences port 8222 to
+#   KEDA and Prometheus only (see nats.yaml:105-108).
+#   consumer "processor" num_pending IS the figure KEDA scales on; its
+#   lagThreshold is 500 and activationLagThreshold 10 (base/processor.yaml:188).
+
+{
+  "memory": 0,
+  "storage": 213119355,
+  "reserved_memory": 0,
+  "reserved_storage": 4563402752,
+  "accounts": 1,
+  "ha_assets": 0,
+  "api": {
+    "total": 5947,
+    "errors": 12
+  },
+  "server_id": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q",
+  "now": "2026-12-12T03:15:06.938803938Z",
+  "config": {
+    "max_memory": 6242159616,
+    "max_storage": 4831838208,
+    "store_dir": "/data/jetstream",
+    "sync_interval": 120000000000
+  },
+  "streams": 2,
+  "consumers": 1,
+  "messages": 123051,
+  "bytes": 213119355,
+  "account_details": [
+    {
+      "name": "$G",
+      "id": "$G",
+      "memory": 0,
+      "storage": 213119355,
+      "reserved_memory": 18446744073709551615,
+      "reserved_storage": 18446744073709551615,
+      "accounts": 0,
+      "ha_assets": 0,
+      "api": {
+        "total": 5947,
+        "errors": 12
+      },
+      "stream_detail": [
+        {
+          "name": "TELEMETRY",
+          "created": "2026-12-11T04:22:48.354209497Z",
+          "cluster": {
+            "leader": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q"
+          },
+          "config": {
+            "name": "TELEMETRY",
+            "subjects": [
+              "TELEMETRY.*"
+            ],
+            "retention": "limits",
+            "max_consumers": -1,
+            "max_msgs": -1,
+            "max_bytes": 4294967296,
+            "max_age": 86400000000000,
+            "max_msgs_per_subject": -1,
+            "max_msg_size": -1,
+            "discard": "new",
+            "storage": "file",
+            "num_replicas": 1,
+            "duplicate_window": 120000000000,
+            "compression": "none",
+            "allow_direct": false,
+            "mirror_direct": false,
+            "sealed": false,
+            "deny_delete": false,
+            "deny_purge": true,
+            "allow_rollup_hdrs": false,
+            "consumer_limits": {}
+          },
+          "state": {
+            "messages": 123051,
+            "bytes": 213119355,
+            "first_seq": 1,
+            "first_ts": "2026-12-11T04:22:58.138493639Z",
+            "last_seq": 123051,
+            "last_ts": "2026-12-12T03:15:06.834875069Z",
+            "num_subjects": 3,
+            "consumer_count": 1
+          },
+          "consumer_detail": [
+            {
+              "stream_name": "TELEMETRY",
+              "name": "processor",
+              "created": "2026-12-12T02:32:19.762769615Z",
+              "config": {
+                "durable_name": "processor",
+                "name": "processor",
+                "deliver_policy": "all",
+                "ack_policy": "explicit",
+                "ack_wait": 30000000000,
+                "max_deliver": 1000,
+                "filter_subject": "TELEMETRY.*",
+                "replay_policy": "instant",
+                "max_waiting": 512,
+                "max_ack_pending": 2000,
+                "num_replicas": 0
+              },
+              "delivered": {
+                "consumer_seq": 123049,
+                "stream_seq": 123049,
+                "last_active": "2026-12-12T03:15:06.408273639Z"
+              },
+              "ack_floor": {
+                "consumer_seq": 123048,
+                "stream_seq": 123048,
+                "last_active": "2026-12-12T03:15:06.407299139Z"
+              },
+              "num_ack_pending": 1,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 2,
+              "ts": "2026-12-12T03:15:06.938850155Z"
+            }
+          ]
+        },
+        {
+          "name": "TELEMETRY_DLQ",
+          "created": "2026-12-12T02:32:21.018090488Z",
+          "cluster": {
+            "leader": "NBE4WPXJ2GPCN2SZZNA4RQZXHHK6HPT7LCUMBWAWHGPIWYYODKLBK53Q"
+          },
+          "config": {
+            "name": "TELEMETRY_DLQ",
+            "subjects": [
+              "TELEMETRY_DLQ"
+            ],
+            "retention": "limits",
+            "max_consumers": -1,
+            "max_msgs": -1,
+            "max_bytes": 268435456,
+            "max_age": 604800000000000,
+            "max_msgs_per_subject": -1,
+            "max_msg_size": -1,
+            "discard": "old",
+            "storage": "file",
+            "num_replicas": 1,
+            "duplicate_window": 120000000000,
+            "compression": "none",
+            "allow_direct": false,
+            "mirror_direct": false,
+            "sealed": false,
+            "deny_delete": false,
+            "deny_purge": false,
+            "allow_rollup_hdrs": false,
+            "consumer_limits": {}
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 1
+}

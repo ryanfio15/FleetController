@@ -1,0 +1,159 @@
+# command: none -- this file is DERIVED, by hand, from the two raw captures below.
+# captured: 2026-12-12T03:52Z (derivation time; the kills were at 03:41:06Z and 03:45:02Z)
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# conditions: 50 simulated vehicles, ~500 rows/sec steady state, for BOTH kills.
+#
+# PROVENANCE -- if a number here disagrees with one of these files, the raw file
+# wins and this table is wrong.
+#   processor kill -> 16-selfheal-processor.txt
+#   ingest kill    -> 17-selfheal-ingest.txt
+#   fleet state    -> 14-scale-summary.txt
+#
+# WHAT WAS DONE: exactly two `kubectl -n fleet delete pod <name> --wait=false`
+# calls. Nothing else was mutated: no manifest, no policy, no scale change, no
+# apply. A delete is NOT a drain, so the ingest PodDisruptionBudget
+# (minAvailable: 1, deploy/k8s/base/ingest.yaml:318-326) does not gate it; the
+# PDB is recorded in both raw files because the report claims PDBs exist.
+#
+# ===========================================================================
+# THE TABLE the report renders as a real Word table
+# ===========================================================================
+#
+# component | pod killed                | node     | time to  | peak        | num_        | rows | seconds
+#           |                           |          | Ready(s) | num_pending | redelivered | lost | missing
+# ----------+---------------------------+----------+----------+-------------+-------------+------+--------
+# processor | processor-f88699d5d-d246f | worker-2 |   2 [1]  |     30      |      0      |  0   |   0
+# ingest    | ingest-55b74645df-vdn9t   | edge-1   |  11 [2]  |     20      |      0      |  0   |   0
+#
+# *** THE TWO "time to Ready" FIGURES ARE NOT COMPARABLE. Do not render this
+# *** column without both footnotes, in the report table itself, or a reader
+# *** concludes the processor recovers five times faster than ingest. It does
+# *** not; the two numbers measure different things.
+# [1] NOT a readiness figure. deploy/k8s/base/processor.yaml carries a
+#     livenessProbe ONLY (processor.yaml:137-141) and NO readinessProbe,
+#     deliberately -- the argument is at processor.yaml:130-136: the metrics
+#     server runs on its own thread, so an HTTP readiness check would answer
+#     even with a stalled consumer loop, and the real backpressure signal is
+#     JetStream consumer lag. So Ready=True fires the moment the container
+#     starts, BEFORE the pod has connected to NATS or to the database. Read 2 s
+#     as "Kubernetes replaced the pod in under a second". The pipeline's actual
+#     recovery is in the lag trace: consumption resumed within roughly ten
+#     seconds, with num_pending back at 0 twice inside the first minute.
+# [2] A GENUINE readiness figure. Two containers, both of which must pass their
+#     TCP probes; the poll trace shows t+3s ContainerCreating 0/2, t+5s Running
+#     0/2, t+8s Running 0/2, t+11s Running 2/2.
+#
+#   processor replacement: processor-f88699d5d-fdnqg on worker-2
+#   ingest    replacement: ingest-55b74645df-zrg9t  on edge-1  (placement held --
+#             placement.yaml:20-21 pins ingest to tier=edge, and the replacement
+#             landed back on edge-1, the published NodePort entry point)
+#   histogram coverage: processor 174/174 seconds, ingest 184/184 seconds
+#
+# ===========================================================================
+# WHY THE INGEST POD CHOSEN WAS THE BUSY ONE
+# ===========================================================================
+# ingest-55b74645df-vdn9t was serving 16,567 of the fleet's requests at the
+# moment of the kill -- roughly 62% of all traffic, and about 31 of the 50
+# vehicles. Killing the idle pod (5wm5k, 0 requests, see 14-scale-summary.txt
+# finding 7) would have proved nothing: no connection would have broken and no
+# sim would have had to retry anything.
+#
+# ===========================================================================
+# THE NO-GAP PROOF, which is the point of this step
+# ===========================================================================
+# A rising total row count is NOT proof of no loss -- it would rise even if a
+# minute of telemetry had vanished. The proof is a per-second histogram keyed on
+# the READING timestamp `ts`, not on insert time, because readings keep their
+# original ts and are written late when a backlog drains. So a correct result is
+# a CONTINUOUS ts histogram despite a real pause in writes.
+#   processor kill: window 174 s, 174 distinct seconds present, 0 missing,
+#                   rows/sec min 490 / max 500 / mean ~499
+#   ingest kill   : window 184 s, 184 distinct seconds present, 0 missing,
+#                   rows/sec min 380 / max 500 / mean 498.7
+# Row counts across the windows: processor 2,888,780 -> 2,945,620 (+56,840);
+# ingest 3,006,140 -> 3,067,780 (+61,640).
+#
+# TWO ARTEFACTS THAT LOOK LIKE LOSS AND ARE NOT. Both were chased down with
+# fresh queries rather than assumed; the detail is in the raw files.
+#  (a) The ingest window's minimum of 380 at 03:47:02 was the second the query
+#      itself ran in, still being written. Re-queried afterwards it is 500.
+#      ALWAYS re-check the last second of a histogram window.
+#  (b) Seconds at 490 (= 500 - 10, one vehicle's ten metrics) occur in BOTH
+#      windows and also in windows containing no kill at all: 41 of 590 seconds
+#      over a quiet ten minutes, uniformly spread, with NO second anywhere ever
+#      exceeding 500. That signature is a per-vehicle sampling cadence slightly
+#      under 1 Hz in the load generator, not pipeline loss -- real loss during
+#      an outage would cluster at the outage and be followed by catch-up seconds
+#      above 500. 0.14% of readings. Attributed, not fixed: the sim is a
+#      service, and this task's frozen scope forbids touching one.
+#
+# ===========================================================================
+# WHAT WAS NOT PROVEN, said plainly
+# ===========================================================================
+# num_redelivered stayed 0 in BOTH kills. The step's premise was that a non-zero
+# redelivery count would be the direct positive evidence of JetStream replaying
+# unacknowledged messages. THAT EVIDENCE WAS NOT OBTAINED. The reason is benign
+# and measurable: num_pending at T-0 was 4 (processor) and 20 (ingest), the
+# processor pod was replaced inside one second, and the consumer's ack_wait is
+# 30 s -- so no message ever aged past its acknowledgement deadline and there
+# was nothing for the server to replay. The replay path remains UNTESTED on
+# FABRIC. Testing it on purpose means holding the processor down for longer than
+# ack_wait, which is a different experiment and was not in the agreed scope.
+# The report must not imply replay was demonstrated. What IS demonstrated is the
+# outcome that matters to a reader: no row lost, no gap in time, and a backlog
+# that peaked at 30 messages against a threshold of 500.
+#
+# ===========================================================================
+# WHAT "TIME TO READY" MEANS FOR EACH COMPONENT -- they are not comparable
+# ===========================================================================
+# processor, 2 s: corroborated from the pod's own conditions, not just the poll
+#   loop -- creationTimestamp, PodScheduled, Initialized, ContainersReady and
+#   Ready are ALL 2026-12-12T03:41:07Z, one second after the delete, with the
+#   event "image already present on machine". BUT deploy/k8s/base/processor.yaml
+#   defines a livenessProbe only (processor.yaml:137-141) and NO readinessProbe,
+#   for the reason argued at processor.yaml:130-136 -- the metrics server runs on
+#   its own thread, so an HTTP readiness check would answer even with a stalled
+#   consumer loop. So Ready=True fires when the container starts, BEFORE it has
+#   connected to NATS or the database. 2 s is "Kubernetes replaced the pod in
+#   under a second", not "the pipeline was consuming again in 2 s". The honest
+#   recovery signal is the lag trace: num_pending never exceeded 30 and returned
+#   to 0 twice inside the first minute (t+39 s and t+57 s), so consumption
+#   resumed within roughly ten seconds.
+# ingest, 11 s: this one IS a real readiness figure. The pod has two containers
+#   and both must pass their TCP probes, and the poll trace shows the honest
+#   progression -- t+3 s ContainerCreating 0/2, t+5 s Running 0/2, t+8 s Running
+#   0/2, t+11 s Running 2/2.
+#
+# ===========================================================================
+# THE FINDING THIS STEP ADDED -- reported, not fixed, outside scope
+# ===========================================================================
+# SELF-HEALING RESTORED THE REPLICA COUNT BUT NOT THE LOAD DISTRIBUTION.
+# Five minutes after the ingest kill:
+#   ingest-55b74645df-b4q24  10,365 requests   (was 2,831 before the kill)
+#   ingest-55b74645df-kq6p9   8,674 requests   (was 2,976)
+#   ingest-55b74645df-zrg9t        0 requests   <- the REPLACEMENT pod
+#   ingest-55b74645df-5wm5k        0 requests   <- idle since before the kill
+# The ~31 vehicles pinned to the dead pod moved onto the two pods that were
+# already busy. Both idle pods stayed idle, including the brand-new one, so two
+# of four ingest pods now carry the entire fleet.
+# MECHANISM, the same one as finding 7 in 14-scale-summary.txt: ingest is a
+# NodePort Service, so kube-proxy picks a backend once per CONNECTION, and the
+# sims hold long-lived TLS connections. They reconnected within a second or two
+# of losing their socket -- while the replacement pod was still 11 s away from
+# being an endpoint -- and nothing reconnects afterwards because the surviving
+# connections never drop.
+# NO ERRORS WERE VISIBLE ANYWHERE WHILE THIS HAPPENED, which is the other half
+# of the result: across the 8 minutes spanning the kill there were 0 real 503s
+# (by counting the log strings "jetstream not connected" and "publish failed",
+# not the digits 503), 0 ingest-api log lines above INFO, and 0 container
+# restarts across all 50 sim-car pods.
+# NOT FIXED. The plausible remedies -- a bounded connection lifetime in the sim,
+# or per-request load balancing in front of ingest -- are design changes.
+#
+# ===========================================================================
+# STATE LEFT BEHIND
+# ===========================================================================
+# Fleet still at 50. ingest 4/4 (5wm5k, b4q24, kq6p9, zrg9t, all on edge-1).
+# processor 1/1 (processor-f88699d5d-fdnqg on worker-2). timescaledb-0 and
+# nats-0 untouched -- they are the next step's subject. prometheus still
+# Pending, untouched.

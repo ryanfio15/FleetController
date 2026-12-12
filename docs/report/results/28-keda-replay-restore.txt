@@ -1,0 +1,145 @@
+# Step 8g -- restore the cluster to the state it was found in, and PROVE each item
+# captured: 2026-12-12T07:35:49Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig
+# NOTE: raw verbatim stdout follows. Do not reformat.
+#
+# FIVE ITEMS, each verified rather than assumed:
+#   1. the pause annotation is gone
+#   2. the ScaledObject is not paused and is healthy
+#   3. the processor is back to its floor of 1 replica (after cooldownPeriod 300 s)
+#   4. the fleet is back to 3 vehicles
+#   5. the processor NetworkPolicy is STILL PRESENT AND UNMODIFIED -- it was
+#      never touched, and this is the proof. The documented runbook at
+#      deploy/k8s/README.md:306-312 would have deleted it; this experiment
+#      deliberately did not, and used KEDA's own pause annotation instead.
+
+
+# ========== 1. the pause annotation is gone ==========
+# command: kubectl -n fleet get scaledobject processor -o jsonpath={.metadata.annotations}
+# at: 2026-12-12T07:35:49Z
+
+{"kubectl.kubernetes.io/last-applied-configuration":"{\"apiVersion\":\"keda.sh/v1alpha1\",\"kind\":\"ScaledObject\",\"metadata\":{\"annotations\":{},\"labels\":{\"app.kubernetes.io/part-of\":\"fleetcontroller\"},\"name\":\"processor\",\"namespace\":\"fleet\"},\"spec\":{\"cooldownPeriod\":300,\"maxReplicaCount\":6,\"minReplicaCount\":1,\"pollingInterval\":15,\"scaleTargetRef\":{\"name\":\"processor\"},\"triggers\":[{\"metadata\":{\"account\":\"$G\",\"activationLagThreshold\":\"10\",\"consumer\":\"processor\",\"lagThreshold\":\"500\",\"natsServerMonitoringEndpoint\":\"nats.fleet.svc:8222\",\"stream\":\"TELEMETRY\"},\"type\":\"nats-jetstream\"}]}}\n"}
+# (the key autoscaling.keda.sh/paused-replicas must NOT appear above)
+
+
+# ========== 5. the processor NetworkPolicy, untouched ==========
+# command: kubectl -n fleet get networkpolicy processor -o yaml
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"annotations":{},"labels":{"app.kubernetes.io/part-of":"fleetcontroller"},"name":"processor","namespace":"fleet"},"spec":{"egress":[{"ports":[{"port":4222,"protocol":"TCP"}],"to":[{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"nats"}}}]},{"ports":[{"port":5432,"protocol":"TCP"}],"to":[{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"timescaledb"}}}]}],"ingress":[{"from":[{"podSelector":{}}],"ports":[{"port":9100,"protocol":"TCP"}]}],"podSelector":{"matchLabels":{"app.kubernetes.io/name":"processor"}},"policyTypes":["Ingress","Egress"]}}
+  creationTimestamp: "2026-12-11T04:00:55Z"
+  generation: 1
+  labels:
+    app.kubernetes.io/part-of: fleetcontroller
+  name: processor
+  namespace: fleet
+  resourceVersion: "24590"
+  uid: 161c24d1-5ae3-4786-89ed-1d7cfed6c1e1
+spec:
+  egress:
+  - ports:
+    - port: 4222
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: nats
+  - ports:
+    - port: 5432
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: timescaledb
+  ingress:
+  - from:
+    - podSelector: {}
+    ports:
+    - port: 9100
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: processor
+  policyTypes:
+  - Ingress
+  - Egress
+
+
+# ========== 4. the fleet back to 3 vehicles ==========
+# command: KUBECONFIG=deploy/fabric/kubeconfig ./fc.sh k8s-scale 3
+# at: 2026-12-12T07:36:02Z
+
+statefulset.apps/sim-car scaled
+Running 3 simulated vehicles (until the next k8s-apply).
+# exit code: 0
+
+# ========== 3. waiting out cooldownPeriod 300 s for the processor to return to 1 ==========
+# Polled, not assumed. KEDA holds the higher replica count for 300 s after the
+# backlog clears (deploy/k8s/base/processor.yaml:177), so an immediate check
+# would read 4 and look like a failed restore.
+
+t+   1s  processor replicas=4  sim-car=50/3
+t+  12s  processor replicas=4  sim-car=3/3
+t+  23s  processor replicas=4  sim-car=3/3
+t+  34s  processor replicas=1  sim-car=3/3
+# restored at t+34s
+
+
+# ========== 2 and 3. final verification, OBSERVED not assumed ==========
+# at: 2026-12-12T07:37:44Z
+
+-- the processor returned to its floor of 1 replica 34 s after the fleet was
+-- scaled back to 3; the poll trace above records the transition at t+34s, and
+-- the three surplus pods were seen Terminating immediately afterwards. The
+-- 300 s cooldownPeriod is measured from the last moment the metric DEMANDED
+-- replicas, which was several minutes earlier during the drain, so the floor
+-- was reached sooner than a naive reading of the 300 s would suggest.
+
+NAME        READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                                                                            SELECTOR
+processor   1/1     1            1           27h   processor    ghcr.io/ryanfio15/fleetcontroller/stream-processor:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f   app.kubernetes.io/name=processor
+NAME        SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED   TRIGGERS         AUTHENTICATIONS   AGE
+processor   apps/v1.Deployment   processor         1     6     True    False    False      False    nats-jetstream                     27h
+NAME      READY   AGE   CONTAINERS    IMAGES
+sim-car   3/3     27h   vehicle-sim   ghcr.io/ryanfio15/fleetcontroller/vehicle-sim:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f
+
+-- full pod listing: the only unhealthy pod must be prometheus, Pending since
+-- long before this work and deliberately untouched.
+
+NAME                          READY   STATUS      RESTARTS   AGE     IP           NODE       NOMINATED NODE   READINESS GATES
+fleet-api-6cbbc99686-9kcjh    1/1     Running     0          5h5m    10.42.3.21   worker-2   <none>           <none>
+fleet-api-6cbbc99686-kchgb    1/1     Running     0          5h5m    10.42.2.22   worker-1   <none>           <none>
+grafana-b8ddb67f8-v9sxs       1/1     Running     0          5h5m    10.42.3.22   worker-2   <none>           <none>
+ingest-55b74645df-5wm5k       2/2     Running     0          5h5m    10.42.1.10   edge-1     <none>           <none>
+ingest-55b74645df-b4q24       2/2     Running     0          5h5m    10.42.1.12   edge-1     <none>           <none>
+ingest-55b74645df-kq6p9       2/2     Running     0          5h5m    10.42.1.13   edge-1     <none>           <none>
+ingest-55b74645df-zrg9t       2/2     Running     0          3h52m   10.42.1.14   edge-1     <none>           <none>
+nats-0                        1/1     Running     0          3h36m   10.42.2.48   worker-1   <none>           <none>
+pg-backup-29950757-f6rvn      0/1     Completed   0          4h20m   10.42.3.30   worker-2   <none>           <none>
+processor-f88699d5d-bd5f9     1/1     Running     0          6m11s   10.42.2.72   worker-1   <none>           <none>
+prometheus-7c4749f657-cdqkb   0/1     Pending     0          27h     <none>       <none>     <none>           <none>
+sim-car-0                     1/1     Running     0          5h5m    10.42.3.27   worker-2   <none>           <none>
+sim-car-1                     1/1     Running     0          5h5m    10.42.2.21   worker-1   <none>           <none>
+sim-car-2                     1/1     Running     0          5h5m    10.42.2.18   worker-1   <none>           <none>
+timescaledb-0                 2/2     Running     0          3h43m   10.42.5.16   state-1    <none>           <none>
+web-ui-dcdd7c7f5-4s8ws        1/1     Running     0          5h5m    10.42.3.26   worker-2   <none>           <none>
+web-ui-dcdd7c7f5-dcxw4        1/1     Running     0          5h5m    10.42.2.17   worker-1   <none>           <none>
+
+-- the processor NetworkPolicy once more, with its creation timestamp: it
+-- predates every command in this report, which is the proof it was never
+-- deleted and re-created.
+
+processor  created: 2026-12-11T04:00:55Z
+
+-- storage unchanged: both data volumes must still be the original PV names.
+
+NAME                 STATUS    VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+data-nats-0          Bound     pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            local-path     <unset>                 27h   Filesystem
+data-timescaledb-0   Bound     pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            local-path     <unset>                 27h   Filesystem
+pg-backup            Bound     pvc-3803f2c2-d432-4fe3-a86e-940b28d45a08   20Gi       RWO            local-path     <unset>                 27h   Filesystem
+prometheus-data      Pending                                                                                       <unset>                 27h   Filesystem
+
+# step 8g restore verification finished: 2026-12-12T07:37:47Z

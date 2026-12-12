@@ -1,0 +1,101 @@
+# Step 8d -- unpause, and catch the scale-up before it drains
+# captured: 2026-12-12T07:31:19Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat.
+
+# THE PEAK IS TRANSIENT AND THE EVIDENCE AGES OUT. KEDA polls every 15 s
+# (pollingInterval, deploy/k8s/base/processor.yaml:176) and a drained backlog
+# stops demanding replicas immediately, so the HPA event and the peak replica
+# count are both short-lived. Sampling is every ~8 s for that reason, and the
+# event capture runs inside the same minute.
+# RECORD WHAT ACTUALLY HAPPENED. If the peak is 4 or 5 because the backlog
+# drained faster than the poll interval could chase, that is the number. The
+# earlier 1 -> 2 result was reported honestly and so is this one.
+
+
+# ============================================================
+# unpause -- kubectl -n fleet annotate scaledobject processor autoscaling.keda.sh/paused-replicas-
+# at: 2026-12-12T07:31:19Z
+# ============================================================
+scaledobject.keda.sh/processor annotated
+
+
+# ============================================================
+# replica count and consumer state every ~8 s
+# at: 2026-12-12T07:31:20Z
+# ============================================================
+t+   1s  replicas=1  ready=1   hpa[<unknown>/500 6]  "num_ack_pending": 100 "num_redelivered": 0 "num_pending": 3383 
+t+  10s  replicas=1  ready=1   hpa[<unknown>/500 6]  "num_ack_pending": 67 "num_redelivered": 0 "num_pending": 2192 
+t+  19s  replicas=4  ready=4   hpa[1739/500 6]  "num_ack_pending": 147 "num_redelivered": 0 "num_pending": 1 
+t+  27s  replicas=4  ready=4   hpa[1739/500 6]  "num_ack_pending": 25 "num_redelivered": 0 "num_pending": 18 
+t+  36s  replicas=4  ready=4   hpa[9250m/500 6]  "num_ack_pending": 21 "num_redelivered": 0 "num_pending": 26 
+t+  44s  replicas=4  ready=4   hpa[9250m/500 6]  "num_ack_pending": 31 "num_redelivered": 0 "num_pending": 0 
+t+  53s  replicas=4  ready=4   hpa[11500m/500 6]  "num_ack_pending": 25 "num_redelivered": 0 "num_pending": 0 
+t+  61s  replicas=4  ready=4   hpa[6500m/500 6]  "num_ack_pending": 24 "num_redelivered": 0 "num_pending": 2 
+t+  69s  replicas=4  ready=4   hpa[6500m/500 6]  "num_ack_pending": 25 "num_redelivered": 0 "num_pending": 22 
+t+  78s  replicas=4  ready=4   hpa[10750m/500 6]  "num_ack_pending": 28 "num_redelivered": 0 "num_pending": 4 
+t+  86s  replicas=4  ready=4   hpa[10750m/500 6]  "num_ack_pending": 32 "num_redelivered": 0 "num_pending": 2 
+t+  94s  replicas=4  ready=4   hpa[10750m/500 6]  "num_ack_pending": 24 "num_redelivered": 0 "num_pending": 0 
+t+ 103s  replicas=4  ready=4   hpa[10750m/500 6]  "num_ack_pending": 27 "num_redelivered": 0 "num_pending": 3 
+t+ 111s  replicas=4  ready=4   hpa[7500m/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 8 
+t+ 120s  replicas=4  ready=4   hpa[7750m/500 6]  "num_ack_pending": 31 "num_redelivered": 0 "num_pending": 7 
+t+ 129s  replicas=4  ready=4   hpa[7750m/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 8 
+t+ 137s  replicas=4  ready=4   hpa[11/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 20 
+t+ 146s  replicas=4  ready=4   hpa[11/500 6]  "num_ack_pending": 22 "num_redelivered": 0 "num_pending": 26 
+t+ 154s  replicas=4  ready=4   hpa[6750m/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 22 
+t+ 162s  replicas=4  ready=4   hpa[6750m/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 19 
+t+ 171s  replicas=4  ready=4   hpa[9500m/500 6]  "num_ack_pending": 36 "num_redelivered": 0 "num_pending": 1 
+t+ 180s  replicas=4  ready=4   hpa[9500m/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 3 
+t+ 188s  replicas=4  ready=4   hpa[9500m/500 6]  "num_ack_pending": 29 "num_redelivered": 0 "num_pending": 8 
+t+ 197s  replicas=4  ready=4   hpa[8/500 6]  "num_ack_pending": 28 "num_redelivered": 0 "num_pending": 8 
+t+ 205s  replicas=4  ready=4   hpa[8/500 6]  "num_ack_pending": 26 "num_redelivered": 0 "num_pending": 12 
+t+ 213s  replicas=4  ready=4   hpa[8500m/500 6]  "num_ack_pending": 23 "num_redelivered": 0 "num_pending": 20 
+
+# PEAK REPLICA COUNT ACTUALLY OBSERVED: 4   (configured maximum is 6)
+
+
+# ============================================================
+# the HPA, its description and the scale events -- captured inside the minute
+# at: 2026-12-12T07:35:01Z
+# ============================================================
+NAME                                                     REFERENCE              TARGETS           MINPODS   MAXPODS   REPLICAS   AGE
+horizontalpodautoscaler.autoscaling/ingest               Deployment/ingest      cpu: 97%/70%      2         4         4          27h
+horizontalpodautoscaler.autoscaling/keda-hpa-processor   Deployment/processor   8500m/500 (avg)   1         6         4          3m42s
+
+NAME                             SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED   TRIGGERS         AUTHENTICATIONS   AGE
+scaledobject.keda.sh/processor   apps/v1.Deployment   processor         1     6     True    True     False      False    nats-jetstream                     27h
+                                                         app.kubernetes.io/name=keda-hpa-processor
+                                                         app.kubernetes.io/part-of=fleetcontroller
+                                                         app.kubernetes.io/version=2.16.1
+                                                         scaledobject.keda.sh/name=processor
+Annotations:                                             <none>
+CreationTimestamp:                                       Sat, 12 Dec 2026 02:31:20 -0500
+Reference:                                               Deployment/processor
+Metrics:                                                 ( current / target )
+  "s0-nats-jetstream-TELEMETRY" (target average value):  8500m / 500
+Min replicas:                                            1
+Max replicas:                                            6
+Deployment pods:                                         4 current / 4 desired
+Conditions:
+  Type            Status  Reason               Message
+  ----            ------  ------               -------
+  AbleToScale     True    ScaleDownStabilized  recent recommendations were higher than current one, applying the highest recent recommendation
+  ScalingActive   True    ValidMetricFound     the HPA was able to successfully calculate a replica count from external metric s0-nats-jetstream-TELEMETRY(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: processor,},MatchExpressions:[]LabelSelectorRequirement{},})
+  ScalingLimited  False   DesiredWithinRange   the desired count is within the acceptable range
+Events:
+  Type    Reason             Age    From                       Message
+  ----    ------             ----   ----                       -------
+  Normal  SuccessfulRescale  3m27s  horizontal-pod-autoscaler  New size: 4; reason: external metric s0-nats-jetstream-TELEMETRY(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: processor,},MatchExpressions:[]LabelSelectorRequirement{},}) above target
+LAST SEEN   TYPE     REASON              OBJECT                                       MESSAGE
+3m28s       Normal   SuccessfulRescale   horizontalpodautoscaler/keda-hpa-processor   New size: 4; reason: external metric s0-nats-jetstream-TELEMETRY(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: processor,},MatchExpressions:[]LabelSelectorRequirement{},}) above target
+
+
+# ============================================================
+# processor pods and their nodes -- placement must still honour tier: pipeline
+# at: 2026-12-12T07:35:02Z
+# ============================================================
+NAME                        READY   STATUS    RESTARTS   AGE     IP           NODE       NOMINATED NODE   READINESS GATES
+processor-f88699d5d-bd5f9   1/1     Running   0          3m29s   10.42.2.72   worker-1   <none>           <none>
+processor-f88699d5d-d4qmx   1/1     Running   0          3m44s   10.42.3.80   worker-2   <none>           <none>
+processor-f88699d5d-gmvv4   1/1     Running   0          3m29s   10.42.3.81   worker-2   <none>           <none>
+processor-f88699d5d-m7npj   1/1     Running   0          3m29s   10.42.2.73   worker-1   <none>           <none>

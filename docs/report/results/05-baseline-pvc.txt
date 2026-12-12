@@ -1,0 +1,14 @@
+# command: kubectl -n fleet get pvc,pv -o wide
+# captured: 2026-12-12T03:14:16Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat; docs/report/build_report.py quotes these numbers.
+
+NAME                                       STATUS    VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+persistentvolumeclaim/data-nats-0          Bound     pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            local-path     <unset>                 23h   Filesystem
+persistentvolumeclaim/data-timescaledb-0   Bound     pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            local-path     <unset>                 23h   Filesystem
+persistentvolumeclaim/pg-backup            Pending                                                                        local-path     <unset>                 23h   Filesystem
+persistentvolumeclaim/prometheus-data      Pending                                                                                       <unset>                 23h   Filesystem
+
+NAME                                                        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM                      STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE   VOLUMEMODE
+persistentvolume/pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            Delete           Bound    fleet/data-timescaledb-0   local-path     <unset>                          23h   Filesystem
+persistentvolume/pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            Delete           Bound    fleet/data-nats-0          local-path     <unset>                          23h   Filesystem

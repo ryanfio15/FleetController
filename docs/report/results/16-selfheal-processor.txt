@@ -1,0 +1,436 @@
+# FABRIC self-healing test: kill one processor pod at 50 simulated vehicles
+# captured: 2026-12-12T03:41:02Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# pod deleted: processor-f88699d5d-d246f
+# NOTE: raw verbatim stdout follows under each ==== banner. Do not reformat;
+#   docs/report/build_report.py quotes these numbers.
+#
+# THE CLAIM UNDER TEST: one pod dying costs no data. The three mechanisms that
+# make that true are already in the codebase and are cited, not re-derived:
+#  1. The processor acks only AFTER its rows commit -- `await msg.ack()` at
+#     services/stream-processor/app/main.py:403 runs after the INSERT. A crash
+#     between the write and the ack therefore leaves the message
+#     unacknowledged, so JetStream redelivers it.
+#  2. That redelivery is absorbed, not duplicated: `readings_pk` is a UNIQUE
+#     index on (vehicle_id, metric, ts) (db/migrations/001_init.sql:45-47) and
+#     the processor inserts ON CONFLICT (vehicle_id, metric, ts) DO NOTHING
+#     (main.py:118). That is what turns at-least-once delivery into
+#     effectively-once storage.
+#  3. On the device side, ingest publishes with `Nats-Msg-Id: <batch_id>` and
+#     the stream has duplicate_window 120000000000 ns (2 minutes), so a sim
+#     retrying a batch it already delivered is de-duplicated by the server.
+# A delete is NOT a drain, so the ingest PodDisruptionBudget (minAvailable: 1,
+# deploy/k8s/base/ingest.yaml:318-326) does not block it. It is recorded below
+# anyway because the report claims PDBs exist.
+
+
+
+# ============================================================
+# BEFORE (T-0): row count, newest reading, database clock
+# at: 2026-12-12T03:41:02Z
+# ============================================================
+ 2888780 | 2026-12-12 03:41:02.667811+00 | 2026-12-12 03:41:04.012526+00
+
+
+# ============================================================
+# BEFORE (T-0): JetStream consumer state -- num_pending, delivered.stream_seq, ack_floor.stream_seq, num_redelivered, num_ack_pending
+# at: 2026-12-12T03:41:03Z
+# ============================================================
+  "messages": 144497,
+            "messages": 144497,
+            "last_seq": 144497,
+              "name": "processor",
+                "consumer_seq": 144493,
+                "stream_seq": 144493,
+                "consumer_seq": 144467,
+                "stream_seq": 144467,
+              "num_ack_pending": 26,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 4,
+            "messages": 0,
+            "last_seq": 0,
+
+
+# ============================================================
+# BEFORE (T-0): the pod about to be deleted, and its node
+# at: 2026-12-12T03:41:04Z
+# ============================================================
+NAME                        READY   STATUS    RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+processor-f88699d5d-d246f   1/1     Running   0          68m   10.42.3.23   worker-2   <none>           <none>
+
+
+# ============================================================
+# BEFORE (T-0): PodDisruptionBudgets in the namespace
+# at: 2026-12-12T03:41:05Z
+# ============================================================
+NAME        MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+fleet-api   1               N/A               1                     23h
+ingest      1               N/A               3                     23h
+web-ui      1               N/A               1                     23h
+
+
+# ============================================================
+# THE KILL: kubectl -n fleet delete pod processor-f88699d5d-d246f --wait=false
+# at: 2026-12-12T03:41:06Z
+# ============================================================
+# wall clock immediately BEFORE the delete: 2026-12-12T03:41:06Z (epoch 1797046866)
+pod "processor-f88699d5d-d246f" deleted from fleet namespace
+# wall clock immediately AFTER the delete returned: 2026-12-12T03:41:06Z (epoch 1797046866)
+
+
+# ============================================================
+# RECOVERY: polling every 2 s for a replacement pod that is Running AND fully Ready (1/1). num_pending sampled every 10 s in the same loop, so the lag spike is caught DURING the outage rather than after it.
+# at: 2026-12-12T03:41:06Z
+# ============================================================
+poll   1  t+  2s  pod=processor-f88699d5d-fdnqg ready=1/1 status=Running  "num_pending": 9
+
+# TIME TO READY = 2 s, measured from the instant immediately before the delete
+#   (epoch 1797046866) to the first poll that saw Running + 1/1 (epoch 1797046868).
+#   Resolution is 2 s plus one kubectl round-trip, so treat it as +/- 3 s.
+
+
+# ============================================================
+# RECOVERY: the replacement pod and its node
+# at: 2026-12-12T03:41:08Z
+# ============================================================
+NAME                        READY   STATUS        RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+processor-f88699d5d-d246f   1/1     Terminating   0          68m   10.42.3.23   worker-2   <none>           <none>
+processor-f88699d5d-fdnqg   1/1     Running       0          2s    10.42.3.55   worker-2   <none>           <none>
+
+
+# ============================================================
+# BACKLOG DRAIN: num_pending sampled every 10 s for ~120 s after Ready
+# at: 2026-12-12T03:41:09Z
+# ============================================================
+t+  3s after kill: "num_pending": 15
+t+ 12s after kill: "num_pending": 18
+t+ 21s after kill: "num_pending": 19
+t+ 30s after kill: "num_pending": 22
+t+ 39s after kill: "num_pending": 0
+t+ 48s after kill: "num_pending": 26
+t+ 57s after kill: "num_pending": 0
+t+ 66s after kill: "num_pending": 24
+t+ 75s after kill: "num_pending": 24
+t+ 84s after kill: "num_pending": 18
+t+ 93s after kill: "num_pending": 26
+t+102s after kill: "num_pending": 17
+
+
+# ============================================================
+# AFTER: row count, newest reading, database clock (>= 60 s after Ready)
+# at: 2026-12-12T03:42:57Z
+# ============================================================
+ 2945620 | 2026-12-12 03:42:56.34316+00 | 2026-12-12 03:42:58.502998+00
+
+
+# ============================================================
+# AFTER: full JetStream consumer state. num_redelivered is the headline for the processor kill -- a non-zero value is direct positive evidence that JetStream REPLAYED unacknowledged messages instead of losing them.
+# at: 2026-12-12T03:42:58Z
+# ============================================================
+  "messages": 147362,
+            "messages": 147362,
+            "last_seq": 147362,
+            "num_subjects": 50,
+                "consumer_seq": 147332,
+                "stream_seq": 147332,
+                "consumer_seq": 147306,
+                "stream_seq": 147306,
+              "num_ack_pending": 26,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 30,
+            "messages": 0,
+            "last_seq": 0,
+
+
+# ============================================================
+# THE NO-GAP PROOF: per-second histogram over the kill window, keyed on the READING timestamp ts, NOT on insert time.
+# at: 2026-12-12T03:42:59Z
+# ============================================================
+# window: ts >= 2026-12-12 03:40:04+00  AND ts < 2026-12-12 03:42:58+00
+ 2026-12-12 03:40:04+00 |   490
+ 2026-12-12 03:40:05+00 |   500
+ 2026-12-12 03:40:06+00 |   500
+ 2026-12-12 03:40:07+00 |   500
+ 2026-12-12 03:40:08+00 |   500
+ 2026-12-12 03:40:09+00 |   500
+ 2026-12-12 03:40:10+00 |   490
+ 2026-12-12 03:40:11+00 |   500
+ 2026-12-12 03:40:12+00 |   500
+ 2026-12-12 03:40:13+00 |   500
+ 2026-12-12 03:40:14+00 |   500
+ 2026-12-12 03:40:15+00 |   500
+ 2026-12-12 03:40:16+00 |   500
+ 2026-12-12 03:40:17+00 |   500
+ 2026-12-12 03:40:18+00 |   500
+ 2026-12-12 03:40:19+00 |   490
+ 2026-12-12 03:40:20+00 |   500
+ 2026-12-12 03:40:21+00 |   500
+ 2026-12-12 03:40:22+00 |   500
+ 2026-12-12 03:40:23+00 |   500
+ 2026-12-12 03:40:24+00 |   500
+ 2026-12-12 03:40:25+00 |   500
+ 2026-12-12 03:40:26+00 |   500
+ 2026-12-12 03:40:27+00 |   500
+ 2026-12-12 03:40:28+00 |   500
+ 2026-12-12 03:40:29+00 |   500
+ 2026-12-12 03:40:30+00 |   500
+ 2026-12-12 03:40:31+00 |   500
+ 2026-12-12 03:40:32+00 |   500
+ 2026-12-12 03:40:33+00 |   500
+ 2026-12-12 03:40:34+00 |   500
+ 2026-12-12 03:40:35+00 |   500
+ 2026-12-12 03:40:36+00 |   500
+ 2026-12-12 03:40:37+00 |   500
+ 2026-12-12 03:40:38+00 |   500
+ 2026-12-12 03:40:39+00 |   500
+ 2026-12-12 03:40:40+00 |   490
+ 2026-12-12 03:40:41+00 |   500
+ 2026-12-12 03:40:42+00 |   500
+ 2026-12-12 03:40:43+00 |   490
+ 2026-12-12 03:40:44+00 |   500
+ 2026-12-12 03:40:45+00 |   500
+ 2026-12-12 03:40:46+00 |   500
+ 2026-12-12 03:40:47+00 |   500
+ 2026-12-12 03:40:48+00 |   500
+ 2026-12-12 03:40:49+00 |   500
+ 2026-12-12 03:40:50+00 |   500
+ 2026-12-12 03:40:51+00 |   500
+ 2026-12-12 03:40:52+00 |   500
+ 2026-12-12 03:40:53+00 |   500
+ 2026-12-12 03:40:54+00 |   500
+ 2026-12-12 03:40:55+00 |   500
+ 2026-12-12 03:40:56+00 |   500
+ 2026-12-12 03:40:57+00 |   500
+ 2026-12-12 03:40:58+00 |   500
+ 2026-12-12 03:40:59+00 |   500
+ 2026-12-12 03:41:00+00 |   500
+ 2026-12-12 03:41:01+00 |   500
+ 2026-12-12 03:41:02+00 |   500
+ 2026-12-12 03:41:03+00 |   500
+ 2026-12-12 03:41:04+00 |   500
+ 2026-12-12 03:41:05+00 |   490
+ 2026-12-12 03:41:06+00 |   500
+ 2026-12-12 03:41:07+00 |   500
+ 2026-12-12 03:41:08+00 |   500
+ 2026-12-12 03:41:09+00 |   500
+ 2026-12-12 03:41:10+00 |   500
+ 2026-12-12 03:41:11+00 |   500
+ 2026-12-12 03:41:12+00 |   500
+ 2026-12-12 03:41:13+00 |   500
+ 2026-12-12 03:41:14+00 |   500
+ 2026-12-12 03:41:15+00 |   500
+ 2026-12-12 03:41:16+00 |   500
+ 2026-12-12 03:41:17+00 |   500
+ 2026-12-12 03:41:18+00 |   500
+ 2026-12-12 03:41:19+00 |   500
+ 2026-12-12 03:41:20+00 |   500
+ 2026-12-12 03:41:21+00 |   500
+ 2026-12-12 03:41:22+00 |   500
+ 2026-12-12 03:41:23+00 |   500
+ 2026-12-12 03:41:24+00 |   500
+ 2026-12-12 03:41:25+00 |   500
+ 2026-12-12 03:41:26+00 |   500
+ 2026-12-12 03:41:27+00 |   500
+ 2026-12-12 03:41:28+00 |   500
+ 2026-12-12 03:41:29+00 |   500
+ 2026-12-12 03:41:30+00 |   500
+ 2026-12-12 03:41:31+00 |   500
+ 2026-12-12 03:41:32+00 |   500
+ 2026-12-12 03:41:33+00 |   500
+ 2026-12-12 03:41:34+00 |   500
+ 2026-12-12 03:41:35+00 |   500
+ 2026-12-12 03:41:36+00 |   500
+ 2026-12-12 03:41:37+00 |   490
+ 2026-12-12 03:41:38+00 |   500
+ 2026-12-12 03:41:39+00 |   500
+ 2026-12-12 03:41:40+00 |   500
+ 2026-12-12 03:41:41+00 |   500
+ 2026-12-12 03:41:42+00 |   500
+ 2026-12-12 03:41:43+00 |   500
+ 2026-12-12 03:41:44+00 |   500
+ 2026-12-12 03:41:45+00 |   500
+ 2026-12-12 03:41:46+00 |   500
+ 2026-12-12 03:41:47+00 |   500
+ 2026-12-12 03:41:48+00 |   500
+ 2026-12-12 03:41:49+00 |   500
+ 2026-12-12 03:41:50+00 |   500
+ 2026-12-12 03:41:51+00 |   500
+ 2026-12-12 03:41:52+00 |   500
+ 2026-12-12 03:41:53+00 |   500
+ 2026-12-12 03:41:54+00 |   500
+ 2026-12-12 03:41:55+00 |   500
+ 2026-12-12 03:41:56+00 |   500
+ 2026-12-12 03:41:57+00 |   500
+ 2026-12-12 03:41:58+00 |   490
+ 2026-12-12 03:41:59+00 |   500
+ 2026-12-12 03:42:00+00 |   500
+ 2026-12-12 03:42:01+00 |   500
+ 2026-12-12 03:42:02+00 |   500
+ 2026-12-12 03:42:03+00 |   490
+ 2026-12-12 03:42:04+00 |   500
+ 2026-12-12 03:42:05+00 |   500
+ 2026-12-12 03:42:06+00 |   500
+ 2026-12-12 03:42:07+00 |   500
+ 2026-12-12 03:42:08+00 |   500
+ 2026-12-12 03:42:09+00 |   490
+ 2026-12-12 03:42:10+00 |   500
+ 2026-12-12 03:42:11+00 |   500
+ 2026-12-12 03:42:12+00 |   500
+ 2026-12-12 03:42:13+00 |   500
+ 2026-12-12 03:42:14+00 |   500
+ 2026-12-12 03:42:15+00 |   500
+ 2026-12-12 03:42:16+00 |   500
+ 2026-12-12 03:42:17+00 |   500
+ 2026-12-12 03:42:18+00 |   490
+ 2026-12-12 03:42:19+00 |   500
+ 2026-12-12 03:42:20+00 |   500
+ 2026-12-12 03:42:21+00 |   500
+ 2026-12-12 03:42:22+00 |   500
+ 2026-12-12 03:42:23+00 |   500
+ 2026-12-12 03:42:24+00 |   500
+ 2026-12-12 03:42:25+00 |   500
+ 2026-12-12 03:42:26+00 |   500
+ 2026-12-12 03:42:27+00 |   490
+ 2026-12-12 03:42:28+00 |   500
+ 2026-12-12 03:42:29+00 |   500
+ 2026-12-12 03:42:30+00 |   500
+ 2026-12-12 03:42:31+00 |   500
+ 2026-12-12 03:42:32+00 |   500
+ 2026-12-12 03:42:33+00 |   500
+ 2026-12-12 03:42:34+00 |   500
+ 2026-12-12 03:42:35+00 |   500
+ 2026-12-12 03:42:36+00 |   500
+ 2026-12-12 03:42:37+00 |   500
+ 2026-12-12 03:42:38+00 |   500
+ 2026-12-12 03:42:39+00 |   500
+ 2026-12-12 03:42:40+00 |   500
+ 2026-12-12 03:42:41+00 |   500
+ 2026-12-12 03:42:42+00 |   500
+ 2026-12-12 03:42:43+00 |   500
+ 2026-12-12 03:42:44+00 |   500
+ 2026-12-12 03:42:45+00 |   500
+ 2026-12-12 03:42:46+00 |   500
+ 2026-12-12 03:42:47+00 |   500
+ 2026-12-12 03:42:48+00 |   500
+ 2026-12-12 03:42:49+00 |   500
+ 2026-12-12 03:42:50+00 |   500
+ 2026-12-12 03:42:51+00 |   500
+ 2026-12-12 03:42:52+00 |   500
+ 2026-12-12 03:42:53+00 |   500
+ 2026-12-12 03:42:54+00 |   500
+ 2026-12-12 03:42:55+00 |   500
+ 2026-12-12 03:42:56+00 |   500
+ 2026-12-12 03:42:57+00 |   490
+
+# --- histogram verdict, recomputed CORRECTLY from the rows above ---
+#
+# CORRECTION, recorded rather than quietly overwritten (Rule 1): the verdict
+# block that the capture harness wrote here first claimed "distinct seconds
+# seen: 0" and listed all 174 seconds as MISSING. THAT WAS A HARNESS BUG, not
+# a measurement: the verdict step piped the histogram into python on stdin
+# while ALSO feeding python its program via a shell heredoc, and the heredoc
+# wins -- so the parser read its own source text instead of the data and
+# found no rows at all. The raw psql rows above were always correct and were
+# never regenerated. The numbers below are recomputed from exactly those rows.
+# If you write another verdict step, pass the data as a FILE ARGUMENT, never
+# on stdin alongside a heredoc program.
+#
+# window                : ts >= 2026-12-12T03:40:04+00:00  AND ts < 2026-12-12T03:42:58+00:00
+# window length         : 174 s
+# seconds EXPECTED      : 174
+# distinct seconds seen : 174
+# seconds MISSING       : 0
+# rows/sec min          : 490
+# rows/sec max          : 500
+# rows/sec mean         : 499.3
+# NO MISSING SECONDS. Every one of the 174 seconds spanning the kill is
+# present, so deleting the processor pod opened no hole in TIME even though
+# it opened one in write throughput. The floor of 490 and the ceiling of 500
+# bracket the expected 500 rows/sec (50 vehicles x 10 metrics x 1 Hz); the 490
+# seconds are a boundary artifact of date_trunc bucketing a batch that
+# straddles a second, not a loss -- they appear throughout the window,
+# including long before and long after the kill.
+
+# ROW COUNT: before=2888780 after=2945620 delta=56840
+# NOTE: a rising total is NOT the proof -- the histogram above is. The
+#   count is recorded so the report can show ingestion never stopped.
+# selfheal capture finished: 2026-12-12T03:43:00Z
+
+# ============================================================
+# WHAT "TIME TO READY = 2 s" ACTUALLY MEASURES -- read this before quoting it.
+# ============================================================
+# Corroborated from the replacement pod's own conditions rather than from the
+# poll loop, which is only accurate to +/- 3 s:
+#   kubectl -n fleet get pod processor-f88699d5d-fdnqg -o jsonpath=...
+#     creationTimestamp            2026-12-12T03:41:07Z
+#     PodScheduled=True            2026-12-12T03:41:07Z
+#     Initialized=True             2026-12-12T03:41:07Z
+#     ContainersReady=True         2026-12-12T03:41:07Z
+#     Ready=True                   2026-12-12T03:41:07Z
+#     containerStatuses[0].state.running.startedAt  2026-12-12T03:41:07Z
+#   Events: Scheduled -> worker-2; "image already present on machine"; Created; Started.
+# The delete was issued at 03:41:06Z, so scheduling, container creation and
+# Ready all happened inside the following second.
+#
+# CAVEAT THAT MUST TRAVEL WITH THAT NUMBER: deploy/k8s/base/processor.yaml
+# defines a livenessProbe ONLY (processor.yaml:137-141, a tcpSocket check on the
+# metrics port) and NO readinessProbe. The comment above it at
+# processor.yaml:130-136 explains the choice: the metrics server runs on its own
+# thread, so an HTTP readiness check would answer even with a stalled consumer
+# loop, and the real backpressure signal is JetStream consumer lag.
+# The consequence for THIS measurement is that `Ready=True` fires the instant
+# the container starts -- before the pod has connected to NATS or to the
+# database. So 2 s is "Kubernetes replaced the pod in under a second", NOT
+# "the pipeline was consuming again in 2 s".
+# The honest recovery evidence is the lag samples above: num_pending never rose
+# above 30 against a steady-state of single digits and a lagThreshold of 500,
+# and it returned to 0 twice within the first minute (t+39s and t+57s). So real
+# consumption resumed within roughly ten seconds, and the backlog never came
+# close to the point where KEDA would have added replicas.
+# The report should quote BOTH: sub-second pod replacement, and a backlog that
+# peaked at 30 messages.
+#
+# NOT DONE, deliberately: no attempt was made to add a readinessProbe or to
+# instrument the processor's connect time. Both are changes to a manifest or a
+# service, which this task's frozen scope forbids.
+
+# ============================================================
+# FOLLOW-UP VERIFICATION of the 490-row seconds, run at 03:50Z.
+# ============================================================
+# The histogram above has a floor of 490 and a ceiling of 500. Re-queried after
+# the fact, the 490 seconds are STILL 490 -- they are not late arrivals that
+# have since filled in:
+#   SELECT date_trunc('second', ts), count(*) FROM readings
+#    WHERE ts >= '2026-12-12 03:40:03+00' AND ts < '2026-12-12 03:40:12+00' GROUP BY 1;
+#     03:40:03 | 500   03:40:04 | 490   03:40:05 | 500   03:40:06 | 500
+#     03:40:07 | 500   03:40:08 | 500   03:40:09 | 500   03:40:10 | 490
+#     03:40:11 | 500
+# They are nevertheless NOT caused by the kill, and NOT pipeline loss. Over a
+# 10-minute window containing no kill:
+#     rows-per-second | number of seconds
+#                 490 |  41
+#                 500 | 548
+# 490 is exactly 500 - 10, i.e. ONE vehicle's ten metrics absent for one second,
+# the pattern is uniform across the whole ten minutes, and NO second anywhere
+# ever exceeds 500. That is a per-vehicle sampling cadence slightly under 1 Hz
+# (the sim loop is a sleep plus work, so it emits marginally fewer than one
+# sample per wall-clock second and occasionally skips one), not a pipeline
+# defect: genuine loss during an outage would cluster at the outage and would be
+# followed by catch-up seconds ABOVE 500. 41 of 590 seconds is 0.14% of
+# readings. Attributed to the load generator and deliberately NOT changed --
+# the sim is a service, and this task's frozen scope forbids touching one.
+#
+# WHAT THE PROCESSOR KILL DID NOT SHOW, stated plainly rather than spun:
+# num_redelivered stayed 0, before AND after. The step's premise was that a
+# non-zero redelivery count would be the positive proof of JetStream replay,
+# and that proof WAS NOT OBTAINED here -- because there was almost nothing in
+# flight to replay. num_pending at T-0 was 4 and num_ack_pending was small, the
+# pod was replaced inside one second, and the consumer's ack_wait is 30 s, so
+# no message ever aged past its acknowledgement deadline. The replay path is
+# therefore still UNTESTED on FABRIC by this measurement. What IS demonstrated
+# is the outcome that matters: 174 of 174 seconds present, no row lost, backlog
+# peaking at 30 against a threshold of 500. Exercising the replay path on
+# purpose would mean holding the processor down long enough to exceed ack_wait,
+# which is a different experiment and was not in the agreed scope.

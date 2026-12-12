@@ -1,0 +1,39 @@
+# command: kubectl -n fleet get hpa,scaledobject -o wide ; kubectl -n fleet describe hpa ingest | tail -30
+# captured: 2026-12-12T03:14:14Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat; docs/report/build_report.py quotes these numbers.
+
+NAME                                                     REFERENCE              TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+horizontalpodautoscaler.autoscaling/ingest               Deployment/ingest      cpu: 84%/70%   2         4         4          23h
+horizontalpodautoscaler.autoscaling/keda-hpa-processor   Deployment/processor   2/500 (avg)    1         6         1          23h
+
+NAME                             SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED    TRIGGERS         AUTHENTICATIONS   AGE
+scaledobject.keda.sh/processor   apps/v1.Deployment   processor         1     6     True    False    False      Unknown   nats-jetstream                     23h
+
+# --- second command: kubectl -n fleet describe hpa ingest | tail -30
+
+Name:                                                  ingest
+Namespace:                                             fleet
+Labels:                                                app.kubernetes.io/part-of=fleetcontroller
+Annotations:                                           <none>
+CreationTimestamp:                                     Thu, 10 Dec 2026 23:00:51 -0500
+Reference:                                             Deployment/ingest
+Metrics:                                               ( current / target )
+  resource cpu on pods  (as a percentage of request):  84% (84m) / 70%
+Min replicas:                                          2
+Max replicas:                                          4
+Deployment pods:                                       4 current / 4 desired
+Conditions:
+  Type            Status  Reason               Message
+  ----            ------  ------               -------
+  AbleToScale     True    ScaleDownStabilized  recent recommendations were higher than current one, applying the highest recent recommendation
+  ScalingActive   True    ValidMetricFound     the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)
+  ScalingLimited  True    TooManyReplicas      the desired replica count is more than the maximum replica count
+Events:
+  Type     Reason                        Age                 From                       Message
+  ----     ------                        ----                ----                       -------
+  Normal   SuccessfulRescale             41m                 horizontal-pod-autoscaler  New size: 4; reason:
+  Warning  FailedGetResourceMetric       41m (x90 over 23h)  horizontal-pod-autoscaler  failed to get cpu utilization: unable to get metrics for resource cpu: no metrics returned from resource metrics API
+  Warning  FailedComputeMetricsReplicas  41m (x90 over 23h)  horizontal-pod-autoscaler  invalid metrics (1 invalid out of 1), first error is: failed to get cpu resource metric value: failed to get cpu utilization: unable to get metrics for resource cpu: no metrics returned from resource metrics API
+  Warning  FailedGetResourceMetric       41m (x2 over 22h)   horizontal-pod-autoscaler  failed to get cpu utilization: did not receive metrics for targeted pods (pods might be unready)
+  Warning  FailedComputeMetricsReplicas  41m (x2 over 22h)   horizontal-pod-autoscaler  invalid metrics (1 invalid out of 1), first error is: failed to get cpu resource metric value: failed to get cpu utilization: did not receive metrics for targeted pods (pods might be unready)

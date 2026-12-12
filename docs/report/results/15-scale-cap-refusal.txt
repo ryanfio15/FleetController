@@ -1,0 +1,31 @@
+# command: KUBECONFIG=deploy/fabric/kubeconfig ./fc.sh k8s-scale 51
+# captured: 2026-12-12T03:36:14Z
+# cluster:  FABRIC five-node RKE2 -- but note NOTHING was sent to the cluster:
+#           require_fleet_size (fc.sh:119-140) refuses BEFORE the kubectl scale,
+#           so this is a read-only outcome. The fleet stayed at 50.
+# NOTE: raw verbatim stderr+stdout and the exit code follow. Do not reformat.
+#
+# WHY THIS GUARD EXISTS (Rule 1, and it is the point of the capture):
+#   db/migrations/003_vehicle_ids_ordinal.sql seeds sim-car-0..sim-car-49 via
+#   generate_series(0, 49), and readings.vehicle_id is a FOREIGN KEY to
+#   vehicles. A 51st sim therefore gets a 202 from ingest -- ingest never
+#   consults the vehicles table -- and the stream-processor then fails the
+#   foreign key on every batch from it. The data is dropped with nothing
+#   reporting the loss. That is the exact silent-failure class CLAUDE.md Rule 2
+#   calls "the expensive ones", which is why the cap is enforced in fc.sh
+#   rather than left to the operator to remember.
+#   SIM_MAX_VEHICLES can only LOWER the cap, never raise it (fc.sh:123-126).
+
+Refusing to run 51 vehicles: the cap is 50.
+
+db/migrations/003_vehicle_ids_ordinal.sql seeds sim-car-0..49,
+and readings.vehicle_id is a foreign key to vehicles. A sim past that
+seed gets a 202 from ingest and is then dropped by the processor, so
+its data is lost with nothing reporting it.
+
+To run more, extend the seed migration first. Raising
+SIM_MAX_VEHICLES on its own cannot lift this cap.
+EXIT CODE: 2
+
+# Confirmation that nothing changed: the StatefulSet is still at 50.
+sim-car   50/50   23h

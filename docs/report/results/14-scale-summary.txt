@@ -1,0 +1,156 @@
+# command: none -- this file is DERIVED, by hand, from the raw captures listed below.
+# captured: 2026-12-12T03:38Z (derivation time; the measurements span 03:14-03:36Z)
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+#
+# PROVENANCE -- every cell below is traceable to one of these files, which hold
+# the verbatim stdout. If a number here disagrees with one of those files, the
+# raw file wins and this table is wrong.
+#   fleet 3  -> 02-baseline-pods.txt, 04-baseline-autoscalers.txt,
+#               08-baseline-rows.txt, 09-baseline-nats-stream.txt
+#   fleet 10 -> 11-scale-10.txt
+#   fleet 25 -> 12-scale-25.txt
+#   fleet 50 -> 13-scale-50.txt
+#   the 51st -> 15-scale-cap-refusal.txt
+#
+# IMAGE PROVENANCE, stated so no reader assumes these numbers came from HEAD:
+# every application pod runs tag sha-c628ecd6bb055c88c190467e649e7990ce2cd08f,
+# i.e. commit c628ecd, which is THREE commits behind the branch HEAD 6fc3f1c at
+# measurement time. The manifests on the cluster were applied before the
+# uncommitted working-tree changes existed.
+#
+# HOW THE RAMP WAS DRIVEN: `KUBECONFIG=deploy/fabric/kubeconfig ./fc.sh k8s-scale N`
+# from the repo root, N = 10, 25, 50, each followed by a 180 s hold before any
+# capture. 180 s because KEDA's pollingInterval is 15 s but the ingest HPA's
+# sync and the sims' first certificate issuance are slower, and a row-rate
+# window taken during pod startup measures startup, not steady state.
+# Raw `kubectl scale` was NOT used: fc.sh is the documented operator path and is
+# what enforces require_fleet_size (fc.sh:119).
+#
+# HOW TO READ THE COLUMNS
+#   ingest cpu%      Two readings ~20 s apart, because `describe hpa ingest`
+#                    shows FailedGetResourceMetric ("no metrics returned from
+#                    resource metrics API", x90 over 23 h) and a single reading
+#                    can land in a gap. Percentage is of the 100m REQUEST, not
+#                    of the node -- 101% is 101m on a 2-core node, not a hot
+#                    node. edge-1 sat at 19-20% of 2 cores throughout.
+#   num_pending      The JetStream consumer's unacknowledged backlog on consumer
+#                    `processor`. This exact figure IS the KEDA metric
+#                    (deploy/k8s/base/processor.yaml:179-189); lagThreshold 500,
+#                    activationLagThreshold 10. Two readings, same reason.
+#   rows/sec         delta(count(*)) over a 60 s window, divided by the
+#                    DATABASE's own now() delta (~61.0 s), never by the shell's
+#                    sleep. Two kubectl exec round-trips add about a second, and
+#                    dividing by 60 overstates the rate by ~1.8%.
+#   freshness        now() - max(ts) at the second sample: how far behind real
+#                    time the newest row in `readings` is. Target is 5 s
+#                    (docs/TECHNICAL_PLAN.md; the 2 s floor is SIM_BATCH_SECONDS,
+#                    deploy/k8s/base/vehicle-sim.yaml:119-120).
+#
+# ===========================================================================
+# THE TABLE the report renders as a real Word table
+# ===========================================================================
+#
+# fleet | sim-car | processor | ingest | ingest cpu%   | num_pending | rows/sec | freshness
+# size  |  ready  | replicas  |replicas| (2 readings)  | (2 readings)|          |   (s)
+# ------+---------+-----------+--------+---------------+-------------+----------+----------
+#    3  |   3/3   |     1     |  4/4   |  84%          |      2      |   29.80  |   1.97
+#   10  | 10/10   |     1     |  4/4   |  92% -> 94%   |    9 -> 8   |   99.49  |   1.56
+#   25  | 25/25   |     1     |  4/4   |  89% -> 91%   |   25 -> 21  |  250.02  |   2.01
+#   50  | 50/50   |     1     |  4/4   |  89% -> 101%  |   51 -> 28  |  502.72  |   1.28
+#
+# ===========================================================================
+# WHAT THE TABLE MEANS -- the findings, so the report does not have to re-derive
+# them and a later agent does not re-measure them
+# ===========================================================================
+#
+# 1. THROUGHPUT IS LINEAR IN FLEET SIZE, at 10.0 rows/sec/vehicle:
+#      3 -> 29.80/3  =  9.93    10 -> 99.49/10 =  9.95
+#     25 -> 250.02/25 = 10.00   50 -> 502.72/50 = 10.05
+#    That constant is explained by the sim's own configuration, not luck:
+#    SIM_SAMPLE_HZ=1 and ten metrics per sample (deploy/k8s/base/vehicle-sim.yaml:114),
+#    batched every SIM_BATCH_SECONDS=2 -- which is why each ingest log line reads
+#    "readings": 20. 50 vehicles x 10 metrics x 1 Hz = 500 rows/sec. Measured
+#    502.72. Nothing was lost and nothing was duplicated at any stage.
+#
+# 2. "THE FLEET GROWS BY CHANGING ONE NUMBER" HELD, 3 -> 50, with no manual step.
+#    Every new pod got its own certificate with CN = pod name through the
+#    cert-manager CSI driver; zero pods stuck in ContainerCreating, zero mount
+#    failures, zero restarts anywhere. 47 new pods were Running within ~1 minute
+#    of each scale command.
+#
+# 3. PLACEMENT HELD AT EVERY STAGE: all 50 sim-car pods landed on worker-1 or
+#    worker-2 -- 12/13 at fleet 25 and an exact 25/25 at fleet 50 -- never on edge-1,
+#    cp-1 or state-1. That is placement.yaml:91 `tier: pipeline` doing its job,
+#    and it is what keeps the sim->ingest hop a real network hop rather than a
+#    loopback call (placement.yaml:78-81).
+#
+# 4. KEDA DID NOT SCALE, AND THAT IS THE SYSTEM WORKING. Peak observed lag was
+#    51 against a threshold of 500, so the processor stayed at its floor of 1
+#    replica the whole way to 50 vehicles. deploy/k8s/README.md:238-245 predicts
+#    "about 40 pending, not 500" and tells you not to tune the threshold down to
+#    the demo; the FABRIC measurement is 51. The 1->6 claim is therefore only
+#    demonstrable against a deliberate backlog, which is NOT what this ramp did.
+#    DELIBERATELY NOT DONE here: the networkpolicy-delete + rollout-restart
+#    backlog procedure from deploy/k8s/README.md:306-312. It mutates cluster
+#    policy, and nothing in this report's agreed scope permits that.
+#
+# 5. THE INGEST HPA IS AT ITS CEILING AND WAS ALREADY THERE AT 3 VEHICLES.
+#    4/4 replicas, maxReplicas 4 (deploy/k8s/base/ingest.yaml:307), CPU above
+#    the 70% target at every stage, and `describe hpa ingest` reporting
+#    ScalingLimited=True TooManyReplicas. So the "ingest scales 2->4 on CPU"
+#    claim is demonstrated, but there is NO headroom left above 50 vehicles:
+#    the next step up has nowhere to go. The node is not the constraint
+#    (edge-1 ran at 19-20% of 2 cores); maxReplicas is.
+#
+# 6. ZERO 503s AT EVERY STAGE, confirmed two independent ways:
+#    (a) ingest-api's own counter has no status="503" child series on any pod --
+#        only status="202" -- and `ingest_requests_total` is incremented on
+#        every outcome, so an absent label value means a true zero.
+#    (b) Envoy's republished stats show only envoy_response_code_class="2"; no
+#        class 5 series and no upstream_rq_pending_overflow on any pod. This
+#        second check matters because Envoy answers 503 ITSELF on circuit-breaker
+#        overflow without ever reaching ingest-api (deploy/envoy/envoy.yaml:315-320),
+#        so counter (a) alone could not have proven it.
+#    DO NOT measure 503s with `grep -ci 503` over the logs. It reported 4 at the
+#    10-vehicle stage and all four were the digits 503 inside a 32-hex-char
+#    batch_id. The correction is written up in 11-scale-10.txt.
+#
+# 7. FINDING, NOT FIXED, NOT IN SCOPE: ONE OF THE FOUR INGEST PODS SERVED NO
+#    TRAFFIC AT ALL, at every fleet size.
+#      ingest-55b74645df-vdn9t  9,786 requests  195,820 readings
+#      ingest-55b74645df-kq6p9  2,976 requests   59,520 readings
+#      ingest-55b74645df-b4q24  2,831 requests   56,640 readings
+#      ingest-55b74645df-5wm5k      0 requests        0 readings
+#    Corroborated independently by Envoy on 5wm5k, which has no
+#    `envoy_http_conn_manager_prefix="telemetry"` counter at all -- not a zero
+#    value, the series does not exist, so nothing ever hit its 8443 listener.
+#    MECHANISM: ingest is a NodePort Service (deploy/k8s/base/ingest.yaml) and
+#    the sims hold long-lived TLS connections, so kube-proxy picks a backend
+#    ONCE PER CONNECTION, not per request. A sim that connects and never
+#    reconnects stays pinned for its lifetime, and 50 connections across 4
+#    backends distributed unevenly and then froze. CONSEQUENCES: (i) the HPA's
+#    CPU figure is an average over four pods, one of which does no request work,
+#    so the busy pods are hotter than the 89-101% suggests; (ii) a quarter of
+#    the provisioned ingest capacity was idle at peak load. NOT A DEFECT IN THE
+#    SENSE OF DATA LOSS -- nothing was dropped and throughput stayed linear.
+#    DELIBERATELY NOT INVESTIGATED FURTHER and DELIBERATELY NOT FIXED: it is
+#    outside this report's frozen scope, and the plausible fixes (a shorter
+#    connection lifetime in the sim, or ingest behind something that load
+#    balances per request) are design changes, not report changes.
+#
+# 8. THE CAP IS REAL AND REFUSES BEFORE IT ACTS. `./fc.sh k8s-scale 51` exited 2
+#    and printed the vehicles-foreign-key explanation without sending anything
+#    to the cluster; the StatefulSet stayed at 50/50. See
+#    15-scale-cap-refusal.txt for the verbatim text.
+#
+# 9. SIDE EFFECT WORTH KNOWING: the pg-backup CronJob (schedule `17 3 * * *`)
+#    fired at 03:17Z, mid-run, and completed in 11 s -- its first ever run, so
+#    it also bound the 20Gi pg-backup claim. It landed on worker-2 (pipeline
+#    tier, per placement.yaml:207-218, which is the B-101 fix). It did not
+#    perturb the 10-vehicle row-rate window, which was taken at 03:23-03:24Z,
+#    six minutes after the Job completed.
+#
+# 10. STATE AT THE END OF THIS STEP: the fleet is LEFT AT 50 on purpose, for the
+#    self-healing measurement. Restoring it to 3 is a later step. Note that any
+#    `k8s-apply` would revert it to the overlay's declared replica count anyway
+#    (deploy/k8s/README.md:163-167).

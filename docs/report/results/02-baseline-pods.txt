@@ -1,0 +1,23 @@
+# command: kubectl -n fleet get pods -o wide
+# captured: 2026-12-12T03:14:03Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat; docs/report/build_report.py quotes these numbers.
+
+NAME                          READY   STATUS      RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+fleet-api-6cbbc99686-9kcjh    1/1     Running     0          41m   10.42.3.21   worker-2   <none>           <none>
+fleet-api-6cbbc99686-kchgb    1/1     Running     0          41m   10.42.2.22   worker-1   <none>           <none>
+grafana-b8ddb67f8-v9sxs       1/1     Running     0          41m   10.42.3.22   worker-2   <none>           <none>
+ingest-55b74645df-5wm5k       2/2     Running     0          41m   10.42.1.10   edge-1     <none>           <none>
+ingest-55b74645df-b4q24       2/2     Running     0          41m   10.42.1.12   edge-1     <none>           <none>
+ingest-55b74645df-kq6p9       2/2     Running     0          41m   10.42.1.13   edge-1     <none>           <none>
+ingest-55b74645df-vdn9t       2/2     Running     0          41m   10.42.1.11   edge-1     <none>           <none>
+migrate-f6mtb                 0/1     Completed   0          41m   10.42.5.14   state-1    <none>           <none>
+nats-0                        1/1     Running     0          23h   10.42.2.9    worker-1   <none>           <none>
+processor-f88699d5d-d246f     1/1     Running     0          41m   10.42.3.23   worker-2   <none>           <none>
+prometheus-7c4749f657-cdqkb   0/1     Pending     0          23h   <none>       <none>     <none>           <none>
+sim-car-0                     1/1     Running     0          41m   10.42.3.27   worker-2   <none>           <none>
+sim-car-1                     1/1     Running     0          41m   10.42.2.21   worker-1   <none>           <none>
+sim-car-2                     1/1     Running     0          41m   10.42.2.18   worker-1   <none>           <none>
+timescaledb-0                 2/2     Running     0          23h   10.42.5.9    state-1    <none>           <none>
+web-ui-dcdd7c7f5-4s8ws        1/1     Running     0          41m   10.42.3.26   worker-2   <none>           <none>
+web-ui-dcdd7c7f5-dcxw4        1/1     Running     0          41m   10.42.2.17   worker-1   <none>           <none>

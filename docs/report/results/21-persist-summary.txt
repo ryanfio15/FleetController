@@ -1,0 +1,163 @@
+# command: none -- this file is DERIVED, by hand, from the two raw captures below.
+# captured: 2026-12-12T04:08Z (derivation time; the restarts were at 03:54:03Z and 04:00:3xZ)
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# conditions: 50 simulated vehicles, ~500 rows/sec steady state, for BOTH restarts.
+#
+# PROVENANCE -- if a number here disagrees with one of these files, the raw file
+# wins and this table is wrong.
+#   timescaledb-0 restart -> 19-persist-timescaledb.txt
+#   nats-0 restart        -> 20-persist-nats.txt
+#   fleet state           -> 14-scale-summary.txt
+#   earlier kills         -> 16-, 17-, 18-selfheal-*.txt
+#
+# WHAT WAS DONE: exactly two `kubectl -n fleet delete pod <name> --wait=false`
+# calls, in this order -- timescaledb-0 first, then nats-0, with the cluster
+# allowed to settle in between (the processor had returned to 1 replica and lag
+# to 54 before the second restart). Nothing else was mutated: no manifest, no
+# policy, no scale change, no apply.
+#
+# ===========================================================================
+# THE TABLE the report renders as a real Word table
+# ===========================================================================
+#
+# component     | PV before      | PV after       | time to  | rows      | rows      | rows | peak        | num_        | 503s     | seconds
+#               |                |                | Ready(s) | before    | after     | lost | num_pending | redelivered | observed | missing
+# --------------+----------------+----------------+----------+-----------+-----------+------+-------------+-------------+----------+--------
+# timescaledb-0 | pvc-2379e364.. | pvc-2379e364.. |   10 [1] | 3,273,880 | 3,301,720 |  0   |    700      |      0      |    0     |    0
+# nats-0        | pvc-df4f6acc.. | pvc-df4f6acc.. |    8 [2] | 3,504,440 | 3,533,440 |  0   |     19      |      0      |   43     |    0
+#
+#   Full PV names, which are the actual assertion -- both UNCHANGED:
+#     data-timescaledb-0  pvc-2379e364-0936-4694-8d0f-19e153a710ac  20Gi  local-path
+#     data-nats-0         pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi  local-path
+#   [1] 2/2 -- the timescaledb container plus the postgres-exporter sidecar.
+#   [2] 1/1. Poll trace: t+3s ContainerCreating 0/1, t+5s Running 0/1, t+8s Running 1/1.
+#   Histogram coverage: timescaledb 115/115 seconds, nats 117/117 seconds.
+#
+# ===========================================================================
+# WHAT EACH RESTART PROVED
+# ===========================================================================
+#
+# --- timescaledb-0 (the database) ---
+# 1. THE PROCESSOR RETRIED INSTEAD OF DYING. restartCount stayed 0 on
+#    processor-f88699d5d-fdnqg throughout, and it was the SAME pod before and
+#    after -- no crashloop, no replacement. That is the behaviour commit ee11314
+#    ("stream-processor: retry the database instead of dying, and require the
+#    DSN") exists to provide, now confirmed on FABRIC under load rather than
+#    only in unit tests.
+# 2. THE BACKLOG BEHAVED EXACTLY AS DESIGNED. Acks stopped, so JetStream
+#    accumulated: num_pending went 85 -> 240 -> 300 -> 500 -> 700 while the
+#    database was away, then 105 at t+37s and 8 at t+45s once it returned. The
+#    buffer absorbed the whole outage and drained in well under a minute.
+# 3. THE SAME DATA CAME BACK, on four independent checks:
+#      PV name unchanged (pvc-2379e364-0936-4694-8d0f-19e153a710ac)
+#      vehicles      50 -> 50          (identical, as required)
+#      readings      3,273,880 -> 3,301,720  (grew, as required -- the backlog drained)
+#      trips         113 -> 114        (grew by one; trips are closed by the
+#                                      rollup worker as cars finish trips, so
+#                                      growth is correct and a DROP would be the
+#                                      failure signal)
+#      alerts        0 -> 0,  dtc_events 0 -> 0  (SIM_FAULT is `none`, so zero is
+#                                      the right answer, not a broken check)
+#      schema_migrations 4 rows, applied_at 2026-12-12 02:32:17-18Z -- timestamps
+#                                      from BEFORE the restart. A pod that had
+#                                      come up on an empty volume would have
+#                                      re-run db/migrate.sh and rewritten those,
+#                                      or found no table. This is the strongest
+#                                      single piece of "same PGDATA" evidence.
+# 4. ZERO GAP IN TIME: 115 of 115 seconds present across the window, rows/sec
+#    min 490 / max 500 / mean 499.2, and NOT ONE second below 490. Rows written
+#    during the outage carry their ORIGINAL ts because they were replayed out of
+#    JetStream after the database returned, which is precisely why the histogram
+#    is continuous even though writing genuinely paused.
+#
+# --- nats-0 (the broker) ---
+# 1. THE BUFFER SURVIVED, as five separate assertions rather than one vague one:
+#      stream TELEMETRY still exists, SAME created timestamp
+#        2026-12-11T04:22:48.354209497Z before AND after
+#      first_seq UNCHANGED at 1 -- nothing was discarded off the front
+#      last_seq ADVANCED 175,212 -> 175,779 -- publishing resumed
+#      durable consumer `processor` recovered off the filestore with its
+#        original creation instant (see the 198-microsecond precision note in
+#        20-persist-nats.txt -- it is a re-serialisation, not a new consumer)
+#      num_subjects still 50 -- one subject per vehicle, so no vehicle dropped out
+#      PV name unchanged (pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73)
+# 2. THE 503 CONTRACT FIRED, AND THIS IS THE FEATURE WORKING. 43 real 503s, the
+#    first non-zero 503 count anywhere in this report. Triangulated three ways
+#    that agree exactly: ingest-api's own counter (24 on b4q24 + 19 on kq6p9),
+#    Envoy's response-code class 5 series on the same two pods (24 and 19), and
+#    43 matching log lines. envoy_cluster_upstream_rq_pending_overflow has no
+#    non-zero series anywhere, so none of the 43 was an Envoy circuit-breaker
+#    503 -- every one was the application's deliberate "telemetry buffer
+#    unavailable" with Retry-After (services/ingest-api/app/main.py:517-527).
+#    Ingest refused to accept data it could not durably store, which is the
+#    correct answer to a broker outage.
+# 3. THE DEVICES BUFFERED AND RESENT. sim-car container restarts: 0 before, 0
+#    after, across all 50 pods. Not one simulator crashed on a refused POST;
+#    they held the readings and flushed them afterwards.
+# 4. ZERO GAP IN TIME: 117 of 117 seconds present, rows/sec min 440 / max 500 /
+#    mean 498.8. The single 440 was the window's last second, i.e. the second
+#    the query itself ran in; re-queried afterwards it is 500. So the gap in the
+#    timeline is zero, and 29,000 rows landed across the window against the
+#    ~500/sec expectation (117 s x 500 = ~58,500 for the full window; the
+#    measured delta covers the 58 s between the two count samples, which at
+#    ~500/sec is ~29,000 -- consistent, not short).
+#
+# ===========================================================================
+# THE UNEXPECTED RESULT: KEDA SCALED, 1 -> 2, ON A REAL BACKLOG
+# ===========================================================================
+# The database restart pushed num_pending to 700, above the ScaledObject's
+# lagThreshold of 500 (deploy/k8s/base/processor.yaml:188), and KEDA's HPA
+# scaled the Deployment to 2 replicas with the event
+#   "SuccessfulRescale ... New size: 2; reason: external metric
+#    s0-nats-jetstream-TELEMETRY(...) above target"
+# The second replica landed on worker-1, the other pipeline node, so the
+# `tier: pipeline` nodeSelector held under scale-out.
+# WHY THIS MATTERS: 13-scale-50.txt records lag peaking at only 51 at 50
+# vehicles, so steady state cannot exercise KEDA, and the documented way to
+# force it (deploy/k8s/README.md:306-312) requires deleting the processor
+# NetworkPolicy -- a mutation outside this task's frozen scope. A database
+# restart exercises it legitimately as a side effect of a persistence test.
+# THE HONEST BOUND: the measured range is 1 -> 2, NOT 1 -> 6. It stopped at 2
+# because the backlog drained faster than the 15 s pollingInterval could chase
+# it (700 at t+29s, 105 at t+37s, 8 at t+45s), so the HPA never recomputed a
+# higher target. The report must say 1 -> 2 and must not imply 1 -> 6 was shown.
+# It reverted to 1 replica about five minutes later, as cooldownPeriod 300 s
+# (processor.yaml:177) requires -- verified before the nats restart was started.
+# NOT DONE, deliberately: no attempt to manufacture a bigger backlog to reach 6.
+#
+# ===========================================================================
+# WHAT IS STILL NOT PROVEN, after four experiments
+# ===========================================================================
+# num_redelivered has been 0 in ALL FOUR failure injections (processor kill,
+# ingest kill, database restart, broker restart). JetStream's REPLAY path is
+# therefore UNTESTED ON FABRIC, and the report must not claim otherwise.
+# The reason is measurable, not mysterious: the consumer ack_wait is 30 s and
+# every outage was shorter -- 2 s, 11 s, 10 s, 8 s -- so no in-flight message
+# ever aged past its acknowledgement deadline. The two restarts also fail to
+# test it for different reasons: during the database outage messages sat in the
+# stream unacked for only ~10 s, while during the broker outage there was no
+# stream to redeliver from at all and the buffering happened one tier further
+# out, in the devices.
+# WHAT IS PROVEN INSTEAD, and it is the outcome replay exists to guarantee:
+# across four injections at 500 rows/sec, zero readings lost and zero seconds
+# missing from the timeline, every time.
+# Testing replay deliberately would mean holding a component down for longer
+# than ack_wait. That is a new experiment, not a widening of this one, and it is
+# left to the human to decide.
+#
+# ===========================================================================
+# MEASUREMENT DISCIPLINE THAT THIS STEP CONFIRMED THREE TIMES
+# ===========================================================================
+# ALWAYS re-query the final second of a histogram window. It is the second the
+# query itself ran in, it is always short, and it has now produced a false dip
+# three times (380, 440, and the 250/260 edges of two ad-hoc windows). Every one
+# became 500 on re-query. A report that quoted the raw minimum without
+# re-querying would have claimed data loss that did not happen.
+#
+# ===========================================================================
+# STATE LEFT BEHIND
+# ===========================================================================
+# Fleet still at 50. timescaledb-0 2/2 on state-1, nats-0 1/1 on worker-1, both
+# on their original volumes. processor back to 1 replica. ingest 4/4 on edge-1.
+# readings ~3.53M. prometheus still Pending, untouched throughout.
+# Step 5 restores the fleet to 3.

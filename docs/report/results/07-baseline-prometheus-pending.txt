@@ -1,0 +1,72 @@
+# command: kubectl -n fleet describe pod -l app.kubernetes.io/name=prometheus | tail -40
+# captured: 2026-12-12T03:14:17Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat; docs/report/build_report.py quotes these numbers.
+
+      cpu:        100m
+      memory:     256Mi
+    Liveness:     http-get http://:http/-/healthy delay=30s timeout=1s period=30s #success=1 #failure=6
+    Readiness:    http-get http://:http/-/ready delay=5s timeout=1s period=10s #success=1 #failure=3
+    Environment:  <none>
+    Mounts:
+      /etc/prometheus from config (ro)
+      /prometheus from data (rw)
+      /tmp from tmp (rw)
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-dcmlk (ro)
+Conditions:
+  Type           Status
+  PodScheduled   False 
+Volumes:
+  config:
+    Type:      ConfigMap (a volume populated by a ConfigMap)
+    Name:      prometheus-config-585dtdt6t4
+    Optional:  false
+  data:
+    Type:       PersistentVolumeClaim (a reference to a PersistentVolumeClaim in the same namespace)
+    ClaimName:  prometheus-data
+    ReadOnly:   false
+  tmp:
+    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
+    Medium:     
+    SizeLimit:  <unset>
+  kube-api-access-dcmlk:
+    Type:                    Projected (a volume that contains injected data from multiple sources)
+    TokenExpirationSeconds:  3607
+    ConfigMapName:           kube-root-ca.crt
+    Optional:                false
+    DownwardAPI:             true
+QoS Class:                   Burstable
+Node-Selectors:              <none>
+Tolerations:                 node.kubernetes.io/not-ready:NoExecute op=Exists for 300s
+                             node.kubernetes.io/unreachable:NoExecute op=Exists for 300s
+Events:
+  Type     Reason            Age                  From               Message
+  ----     ------            ----                 ----               -------
+  Warning  FailedScheduling  22m (x278 over 23h)  default-scheduler  0/5 nodes are available: pod has unbound immediate PersistentVolumeClaims. not found
+
+# --- second command (added because the scheduler message "not found" names no
+# --- StorageClass; this is the evidence that the class the manifest asks for
+# --- does not exist on FABRIC): kubectl -n fleet describe pvc prometheus-data
+
+Name:          prometheus-data
+Namespace:     fleet
+StorageClass:  
+Status:        Pending
+Volume:        
+Labels:        app.kubernetes.io/name=prometheus
+               app.kubernetes.io/part-of=fleetcontroller
+Annotations:   <none>
+Finalizers:    [kubernetes.io/pvc-protection]
+Capacity:      
+Access Modes:  
+VolumeMode:    Filesystem
+Used By:       prometheus-7c4749f657-cdqkb
+Events:
+  Type    Reason         Age                     From                         Message
+  ----    ------         ----                    ----                         -------
+  Normal  FailedBinding  4m22s (x5563 over 23h)  persistentvolume-controller  no persistent volumes available for this claim and no storage class is set
+
+# --- third command (what StorageClasses actually exist): kubectl get storageclass
+
+NAME         PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-path   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  23h

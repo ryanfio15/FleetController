@@ -1,0 +1,283 @@
+# FABRIC restore and final-state verification (step 5 of the report measurement run)
+# captured: 2026-12-12T04:06:28Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows under each ==== banner. Do not reformat.
+#
+# PURPOSE: the agreed scope for this measurement run says the cluster is left as
+# it was found, i.e. the simulated fleet back at 3. This file is both the restore
+# and the evidence that nothing else was left changed.
+
+
+# ============================================================
+# 5a. RESTORE: KUBECONFIG=deploy/fabric/kubeconfig ./fc.sh k8s-scale 3
+# at: 2026-12-12T04:06:28Z
+# ============================================================
+statefulset.apps/sim-car scaled
+Running 3 simulated vehicles (until the next k8s-apply).
+EXIT CODE: 0
+
+
+# ============================================================
+# 5b. SETTLE: polling until the StatefulSet reads 3/3 AND no sim-car pod above
+# ordinal 2 remains. StatefulSets terminate in REVERSE ordinal order, so
+# sim-car-49 goes first and sim-car-3 last -- firing the scale command and
+# assuming it is done would capture a half-torn-down fleet.
+# ============================================================
+t+   2s  statefulset=3/3  sim-car pods present=3  of which ordinal>2: 0
+# settled at t+2s
+
+
+# ============================================================
+# 5c. FINAL POD LISTING
+# command: kubectl -n fleet get pods -o wide
+# at: 2026-12-12T04:06:57Z
+# ============================================================
+NAME                          READY   STATUS      RESTARTS   AGE     IP           NODE       NOMINATED NODE   READINESS GATES
+fleet-api-6cbbc99686-9kcjh    1/1     Running     0          94m     10.42.3.21   worker-2   <none>           <none>
+fleet-api-6cbbc99686-kchgb    1/1     Running     0          94m     10.42.2.22   worker-1   <none>           <none>
+grafana-b8ddb67f8-v9sxs       1/1     Running     0          94m     10.42.3.22   worker-2   <none>           <none>
+ingest-55b74645df-5wm5k       2/2     Running     0          94m     10.42.1.10   edge-1     <none>           <none>
+ingest-55b74645df-b4q24       2/2     Running     0          94m     10.42.1.12   edge-1     <none>           <none>
+ingest-55b74645df-kq6p9       2/2     Running     0          94m     10.42.1.13   edge-1     <none>           <none>
+ingest-55b74645df-zrg9t       2/2     Running     0          21m     10.42.1.14   edge-1     <none>           <none>
+nats-0                        1/1     Running     0          5m14s   10.42.2.48   worker-1   <none>           <none>
+pg-backup-29950757-f6rvn      0/1     Completed   0          49m     10.42.3.30   worker-2   <none>           <none>
+processor-f88699d5d-fdnqg     1/1     Running     0          25m     10.42.3.55   worker-2   <none>           <none>
+prometheus-7c4749f657-cdqkb   0/1     Pending     0          24h     <none>       <none>     <none>           <none>
+sim-car-0                     1/1     Running     0          94m     10.42.3.27   worker-2   <none>           <none>
+sim-car-1                     1/1     Running     0          94m     10.42.2.21   worker-1   <none>           <none>
+sim-car-2                     1/1     Running     0          94m     10.42.2.18   worker-1   <none>           <none>
+timescaledb-0                 2/2     Running     0          12m     10.42.5.16   state-1    <none>           <none>
+web-ui-dcdd7c7f5-4s8ws        1/1     Running     0          94m     10.42.3.26   worker-2   <none>           <none>
+web-ui-dcdd7c7f5-dcxw4        1/1     Running     0          94m     10.42.2.17   worker-1   <none>           <none>
+
+
+# ============================================================
+# 5c. FINAL WORKLOADS
+# command: kubectl -n fleet get deploy,statefulset -o wide
+# at: 2026-12-12T04:06:57Z
+# ============================================================
+NAME                         READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS         IMAGES                                                                                                                                                                                        SELECTOR
+deployment.apps/fleet-api    2/2     2            2           24h   fleet-api          ghcr.io/ryanfio15/fleetcontroller/fleet-api:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f                                                                                                      app.kubernetes.io/name=fleet-api
+deployment.apps/grafana      1/1     1            1           24h   grafana            grafana/grafana:11.4.0                                                                                                                                                                        app.kubernetes.io/name=grafana
+deployment.apps/ingest       4/4     4            4           24h   envoy,ingest-api   envoyproxy/envoy:v1.32.13@sha256:6bf0d37dd5e8eac4b37effe89a1aec4760f7f2ce860d1fd6af22147eb87a5058,ghcr.io/ryanfio15/fleetcontroller/ingest-api:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f   app.kubernetes.io/name=ingest
+deployment.apps/processor    1/1     1            1           24h   processor          ghcr.io/ryanfio15/fleetcontroller/stream-processor:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f                                                                                               app.kubernetes.io/name=processor
+deployment.apps/prometheus   0/1     1            0           24h   prometheus         prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996                                                                                                app.kubernetes.io/name=prometheus
+deployment.apps/web-ui       2/2     2            2           24h   nginx              ghcr.io/ryanfio15/fleetcontroller/web-ui:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f                                                                                                         app.kubernetes.io/name=web-ui
+
+NAME                           READY   AGE   CONTAINERS                      IMAGES
+statefulset.apps/nats          1/1     24h   nats                            nats:2.10-alpine
+statefulset.apps/sim-car       3/3     24h   vehicle-sim                     ghcr.io/ryanfio15/fleetcontroller/vehicle-sim:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f
+statefulset.apps/timescaledb   1/1     24h   timescaledb,postgres-exporter   timescale/timescaledb:2.17.2-pg16,quay.io/prometheuscommunity/postgres-exporter:v0.17.1
+
+
+# ============================================================
+# 5c. FINAL AUTOSCALERS. The processor is expected back at 1 replica: KEDA scaled it to 2 during the database restart (see 19-persist-timescaledb.txt) and cooldownPeriod 300 s returned it.
+# command: kubectl -n fleet get hpa,scaledobject -o wide
+# at: 2026-12-12T04:06:58Z
+# ============================================================
+NAME                                                     REFERENCE              TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+horizontalpodautoscaler.autoscaling/ingest               Deployment/ingest      cpu: 87%/70%   2         4         4          24h
+horizontalpodautoscaler.autoscaling/keda-hpa-processor   Deployment/processor   2/500 (avg)    1         6         1          24h
+
+NAME                             SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE   FALLBACK   PAUSED    TRIGGERS         AUTHENTICATIONS   AGE
+scaledobject.keda.sh/processor   apps/v1.Deployment   processor         1     6     True    False    False      Unknown   nats-jetstream                     24h
+
+
+# ============================================================
+# 5c. FINAL STORAGE. The two data volumes MUST still be the names recorded before the step-4 restarts: data-timescaledb-0 = pvc-2379e364-0936-4694-8d0f-19e153a710ac, data-nats-0 = pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73.
+# command: kubectl -n fleet get pvc,pv -o wide
+# at: 2026-12-12T04:06:59Z
+# ============================================================
+NAME                                       STATUS    VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE   VOLUMEMODE
+persistentvolumeclaim/data-nats-0          Bound     pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            local-path     <unset>                 24h   Filesystem
+persistentvolumeclaim/data-timescaledb-0   Bound     pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            local-path     <unset>                 24h   Filesystem
+persistentvolumeclaim/pg-backup            Bound     pvc-3803f2c2-d432-4fe3-a86e-940b28d45a08   20Gi       RWO            local-path     <unset>                 24h   Filesystem
+persistentvolumeclaim/prometheus-data      Pending                                                                                       <unset>                 24h   Filesystem
+
+NAME                                                        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM                      STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE   VOLUMEMODE
+persistentvolume/pvc-2379e364-0936-4694-8d0f-19e153a710ac   20Gi       RWO            Delete           Bound    fleet/data-timescaledb-0   local-path     <unset>                          24h   Filesystem
+persistentvolume/pvc-3803f2c2-d432-4fe3-a86e-940b28d45a08   20Gi       RWO            Delete           Bound    fleet/pg-backup            local-path     <unset>                          49m   Filesystem
+persistentvolume/pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73   5Gi        RWO            Delete           Bound    fleet/data-nats-0          local-path     <unset>                          24h   Filesystem
+
+
+# ============================================================
+# 5c. RATE WINDOW AT 3 VEHICLES -- closing the loop on the ramp in 14-scale-summary.txt.
+# A 30 s settle first, so the window measures three vehicles rather than the tail
+# of the backlog the other 47 left behind. Rate is from the DATABASE clock, not
+# the shell sleep, exactly as every earlier window.
+# at: 2026-12-12T04:07:17Z
+# ============================================================
+-- T0
+ 3653760 | 2026-12-12 04:07:47.422343+00 | 2026-12-12 04:07:48.604131+00
+-- T1 (nominally 60 s later)
+ 3655560 | 2026-12-12 04:08:47.515395+00 | 2026-12-12 04:08:49.697061+00
+
+# ARITHMETIC (agent-facing, Rule 1), fleet size 3 after restore:
+#   count T0 = 3653760 at now()=2026-12-12 04:07:48.604131+00
+#   count T1 = 3655560 at now()=2026-12-12 04:08:49.697061+00
+#   delta    = 1800 rows over a 61.092930 s window (database clock)
+#   RATE     = 29.46 rows/sec = 1768 rows/min   <- QUOTE THIS
+#   per vehicle = 9.82 rows/sec, against 10.0 at every stage of the ramp
+#   FRESHNESS now() - max(ts) = 2.18 s behind, 5 s target
+
+
+# ============================================================
+# 5c. FINAL JETSTREAM STATE
+# command: kubectl exec -n fleet nats-0 -- wget -qO- "http://127.0.0.1:8222/jsz?streams=1&consumers=1"
+# at: 2026-12-12T04:09:03Z
+# ============================================================
+  "messages": 182556,
+  "bytes": 316725856,
+      "name": "$G",
+          "name": "TELEMETRY",
+            "messages": 182556,
+            "bytes": 316725856,
+            "first_seq": 1,
+            "first_ts": "2026-12-11T04:22:58.138493639Z",
+            "last_seq": 182556,
+            "last_ts": "2026-12-12T04:09:04.620770748Z",
+            "num_subjects": 50,
+            "consumer_count": 1
+              "name": "processor",
+              "num_redelivered": 0,
+              "num_pending": 1,
+          "name": "TELEMETRY_DLQ",
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+#
+# READ num_subjects CAREFULLY: it still reads 50, not 3, and that is CORRECT.
+# A JetStream subject exists in the stream as long as any retained message was
+# published to it. sim-car-3..49 stopped publishing when the fleet was restored,
+# but their TELEMETRY.sim-car-N messages are still inside the 24 h retention
+# window (max_age 86400000000000 ns), so their subjects are still counted.
+# They will age out of the count on their own as retention expires -- nothing
+# is wrong and nothing needs doing. At the 3-vehicle baseline in
+# 09-baseline-nats-stream.txt this figure read 3 because the cluster had never
+# run more than three vehicles at that point.
+
+
+# ============================================================
+# 5c. EVENT AUDIT TRAIL -- the last 30 namespace events, which is the
+# independent record of everything this measurement run did to the cluster.
+# command: kubectl -n fleet get events --sort-by=.lastTimestamp | tail -30
+# at: 2026-12-12T04:09:04Z
+# ============================================================
+2m36s       Normal    Killing                 pod/sim-car-41                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-21                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-49                                            Stopping container vehicle-sim
+2m36s       Normal    SuccessfulDelete        statefulset/sim-car                                       Delete Pod sim-car-46 in StatefulSet sim-car successful
+2m36s       Normal    Killing                 pod/sim-car-44                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-23                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-24                                            Stopping container vehicle-sim
+2m36s       Normal    SuccessfulDelete        statefulset/sim-car                                       Delete Pod sim-car-47 in StatefulSet sim-car successful
+2m36s       Normal    Killing                 pod/sim-car-25                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-39                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-38                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-26                                            Stopping container vehicle-sim
+2m36s       Normal    Killing                 pod/sim-car-37                                            Stopping container vehicle-sim
+2m36s       Normal    SuccessfulDelete        statefulset/sim-car                                       Delete Pod sim-car-49 in StatefulSet sim-car successful
+2m36s       Normal    Killing                 pod/sim-car-48                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-6                                             Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-15                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-8                                             Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-10                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-11                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-4                                             Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-9                                             Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-18                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-7                                             Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-16                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-17                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-14                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-5                                             Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-13                                            Stopping container vehicle-sim
+2m35s       Normal    Killing                 pod/sim-car-12                                            Stopping container vehicle-sim
+
+
+# ============================================================
+# 5d. BEFORE/AFTER DELTA -- what is different about this cluster now versus the
+# baseline captured in 01-09-*.txt, and why. Anything NOT listed here is
+# unchanged.
+# ============================================================
+#
+# RESTORED, as the agreed scope requires:
+#  1. sim-car is back at 3/3, and the three survivors are the ORIGINAL pods --
+#     sim-car-0, -1, -2, age 94m, restarts 0. They were never touched by any of
+#     the four failure injections. sim-car-3..49 were deleted in reverse ordinal
+#     order and the whole teardown settled in about 2 s.
+#  2. The ingestion rate is back in its baseline band: 29.46 rows/sec at 3
+#     vehicles now, against 29.80 rows/sec at the same fleet size in
+#     08-baseline-rows.txt -- a 1.1% difference, i.e. sampling noise. Per
+#     vehicle that is 9.82 rows/sec against the 9.93-10.05 seen at every stage
+#     of the ramp. Freshness 2.18 s against 1.97 s at baseline, both inside the
+#     5 s target.
+#  3. The processor is back at 1 replica. KEDA had scaled it to 2 during the
+#     database restart (19-persist-timescaledb.txt) and cooldownPeriod 300 s
+#     returned it, exactly as configured.
+#
+# EXPECTED AND ACCEPTABLE DIFFERENCES:
+#  4. readings holds 3,655,560 rows against 2,460,480 at baseline -- about
+#     1.195 million more, because 50 vehicles ran for roughly an hour. Nothing
+#     was deleted from the table at any point.
+#  5. The pg-backup PVC is now Bound to pvc-3803f2c2-d432-4fe3-a86e-940b28d45a08
+#     (20Gi, local-path, PV age ~49m) where 05-baseline-pvc.txt recorded it
+#     Pending. HONEST ACCOUNT OF WHY: the pg-backup CronJob is scheduled
+#     `17 3 * * *` and had never run (LAST SCHEDULE <none> at baseline). It
+#     fired at 03:17Z, in the middle of this run, completed in 11 s, and
+#     local-path's WaitForFirstConsumer then bound the claim. We caused this
+#     only by being present during its schedule -- no command of ours triggered
+#     it -- but it is a real state change and is recorded rather than glossed.
+#     A `job.batch/pg-backup-29950757` (Complete 1/1) and its Completed pod now
+#     exist in the namespace where the baseline had neither.
+#  6. Four pods are new instances after the four failure injections, with new
+#     names, new pod IPs and younger ages:
+#       processor-f88699d5d-d246f -> processor-f88699d5d-fdnqg  (worker-2, 10.42.3.55)
+#       ingest-55b74645df-vdn9t   -> ingest-55b74645df-zrg9t    (edge-1,  10.42.1.14)
+#       timescaledb-0  same name, new instance                  (state-1, 10.42.5.16)
+#       nats-0         same name, new instance                  (worker-1, 10.42.2.48)
+#     Both StatefulSet pods came back on their correct tiers and on their
+#     ORIGINAL volumes -- data-timescaledb-0 is still
+#     pvc-2379e364-0936-4694-8d0f-19e153a710ac and data-nats-0 is still
+#     pvc-df4f6acc-e7ec-4ff6-94d0-f5f39c118d73, verified in the storage capture
+#     above.
+#  7. The JetStream stream has grown: 182,556 messages against 123,051 at
+#     baseline, last_seq 182,556 against 123,051. first_seq is STILL 1, so
+#     nothing has aged out of the 24 h retention window yet and no message was
+#     ever discarded. num_subjects reads 50 rather than 3 -- correct, and
+#     explained in the JetStream section above: subjects persist while any
+#     retained message references them.
+#  8. prometheus is still 0/1 Pending at 24h with prometheus-data still Pending
+#     and still StorageClass-less. Untouched throughout, exactly as ruled.
+#
+# ONE DIFFERENCE NOT ON THE ORCHESTRATOR'S EXPECTED LIST, flagged as instructed:
+#  9. THE `migrate` JOB AND ITS POD ARE GONE. 03-baseline-workloads.txt recorded
+#     `job.batch/migrate  Complete 1/1  3s  50m` and 02-baseline-pods.txt
+#     recorded `migrate-f6mtb  0/1  Completed  state-1`. Neither exists now.
+#     CAUSE, and it is not us: deploy/k8s/base/migrate-job.yaml:47 sets
+#     `ttlSecondsAfterFinished: 3600`, so Kubernetes' TTL controller deletes the
+#     finished Job one hour after completion. The Job completed at about 02:32Z
+#     (it was 50m old at the 03:22Z capture), so collection was due at about
+#     03:32Z -- inside our measurement window, by the clock rather than by any
+#     command we ran. NOTHING IS WRONG: the migration ledger in the database
+#     still holds its 4 rows with their original applied_at timestamps of
+#     2026-12-12 02:32:17-18Z, which is the durable record. A report reader
+#     comparing the baseline pod list to the final one would otherwise think a
+#     workload vanished.
+#     CONSEQUENCE WORTH KNOWING, not acted on: because the Job object is gone,
+#     the next `k8s-apply`/`fleetctl.py up --only app` will recreate it rather
+#     than hit the `field is immutable` error that deploy/k8s/README.md:91-95
+#     warns about. That is a convenience, not a change we made.
+#
+# NOTHING ELSE DIFFERS. Node count, node labels, node readiness, every Service
+# and its ports, the single Ingress and its three paths, both HPAs and their
+# bounds, the ScaledObject, the NetworkPolicies, the Secrets, the deployed image
+# tags (all still sha-c628ecd6..., three commits behind HEAD 6fc3f1c) and the
+# replica counts of every other workload are as recorded in 01-09.
+#
+# restore and final-state capture finished.

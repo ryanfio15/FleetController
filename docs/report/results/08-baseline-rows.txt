@@ -1,0 +1,30 @@
+# command: kubectl exec -n fleet timescaledb-0 -c timescaledb -- psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -t -c "SELECT count(*), max(ts), now() FROM readings;"  (twice, 60 s apart)
+# captured: 2026-12-12T03:14:47Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat; docs/report/build_report.py quotes these numbers.
+# NOTE: there is NO postgres role named "postgres" on this cluster -- the roles are
+#       the least-privilege ones seeded by db/migrations. $POSTGRES_USER / $POSTGRES_DB
+#       are read from the timescaledb container env, which is the only method that works.
+
+## T0 (2026-12-12T03:14:47Z)
+ 2460480 | 2026-12-12 03:14:46.797347+00 | 2026-12-12 03:14:48.793738+00
+
+## T0+60s (2026-12-12T03:15:48Z)
+ 2462300 | 2026-12-12 03:15:47.890139+00 | 2026-12-12 03:15:49.858853+00
+
+# ARITHMETIC (agent-facing, Rule 1): rows/sec over the 60 s window.
+#   T0    count = 2460480
+#   T0+60 count = 2462300
+#   delta       = 1820 rows over 60 s
+#   rate        = 30.33 rows/sec  (= 1820.0 rows/min)
+# The fleet is 3 sim-car pods at this baseline; expect ~25 msg/s per the plan.
+# ARITHMETIC CORRECTION, from the database's own now() rather than from the
+# shell's nominal 60 s sleep -- quote THIS rate, not the line above, because the
+# two kubectl exec round-trips add about a second to the window:
+#   window = 2026-12-12 03:15:49.858853+00 - 2026-12-12 03:14:48.793738+00
+#          = 61.065115 s
+#   rate   = 1820 / 61.065115 = 29.80 rows/sec = 1788 rows/min
+# FRESHNESS (the "seconds behind" claim in deploy/k8s/README.md's verification
+# table): now() - max(ts) at the second sample
+#          = 03:15:49.858853 - 03:15:47.890139 = 1.97 s behind, against the 5 s
+#   target in docs/TECHNICAL_PLAN.md. Measured on FABRIC, 3 sim-car pods.

@@ -1,0 +1,93 @@
+# Steps 8b and 8c -- pause the consumer at zero replicas and hold ~120 s
+# captured: 2026-12-12T07:28:51Z
+# cluster:  FABRIC five-node RKE2, via KUBECONFIG=deploy/fabric/kubeconfig (SSH tunnel to https://127.0.0.1:6443)
+# NOTE: raw verbatim stdout follows. Do not reformat.
+
+# METHOD DEVIATION FROM THE REPO RUNBOOK, STATED ON PURPOSE.
+# deploy/k8s/README.md:306-312 forces KEDA by deleting the processor
+# NetworkPolicy and restarting the Deployment. That is NOT what was done here.
+# Deleting a NetworkPolicy removes a security control from a live cluster to
+# produce a demonstration number, and the control would be absent for the whole
+# window. The processor NetworkPolicy was never touched; step 8g proves it is
+# still present and unmodified.
+# What was used instead is KEDA's own supported pause annotation,
+#   autoscaling.keda.sh/paused-replicas="0"
+# which pins the Deployment at zero without editing any manifest and is undone
+# by removing one annotation. The ScaledObject spec in
+# deploy/k8s/base/processor.yaml is unchanged.
+#
+# WHAT SHOULD HAPPEN WHILE THE CONSUMER IS DOWN: ingest keeps answering 202.
+# NATS itself is healthy -- only its consumer is stopped -- so there is nothing
+# for ingest to refuse. 503s here would mean the broker is unhealthy, which is
+# a different and much worse problem than the one being tested.
+
+
+# ============================================================
+# pause -- kubectl -n fleet annotate scaledobject processor autoscaling.keda.sh/paused-replicas="0" --overwrite
+# at: 2026-12-12T07:28:51Z
+# ============================================================
+scaledobject.keda.sh/processor annotated
+
+
+# ============================================================
+# confirm the pause took effect -- the Deployment must reach 0/0 and the ScaledObject must report PAUSED
+# at: 2026-12-12T07:29:04Z
+# ============================================================
+NAME        READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                                                                            SELECTOR
+processor   0/0     0            0           27h   processor    ghcr.io/ryanfio15/fleetcontroller/stream-processor:sha-c628ecd6bb055c88c190467e649e7990ce2cd08f   app.kubernetes.io/name=processor
+NAME        SCALETARGETKIND      SCALETARGETNAME   MIN   MAX   READY   ACTIVE    FALLBACK   PAUSED   TRIGGERS         AUTHENTICATIONS   AGE
+processor   apps/v1.Deployment   processor         1     6     True    Unknown   False      True     nats-jetstream                     27h
+NAME                        READY   STATUS        RESTARTS   AGE
+processor-f88699d5d-fdnqg   1/1     Terminating   0          3h47m
+
+# deployment .status.replicas after the pause: 0  (expected empty or 0)
+
+
+# ============================================================
+# backlog growth -- num_pending sampled every ~15 s for ~120 s
+# at: 2026-12-12T07:29:06Z
+# ============================================================
+t+  14s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 300 
+t+  28s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 647 
+t+  42s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 997 
+t+  56s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 1344 
+t+  70s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 1694 
+t+  84s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 2044 
+t+  98s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 2394 
+t+ 112s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 2744 
+t+ 126s  "num_ack_pending": 0 "num_redelivered": 0 "num_pending": 3092 
+# outage length at the end of sampling: 140 s (ack_wait is 30 s, so in-flight
+#   messages have aged well past their acknowledgement deadline)
+
+
+# ============================================================
+# 503 check during the outage -- per-pod ingest_requests_total, the established method. NEVER grep -ci 503: it matches the digits inside a 32-hex-char batch_id and produced four phantom 503s at the 10-vehicle stage (see 11-scale-10.txt).
+# at: 2026-12-12T07:31:12Z
+# ============================================================
+--- ingest-55b74645df-5wm5k
+ingest_nats_connected 1.0
+--- ingest-55b74645df-b4q24
+ingest_requests_total{status="202"} 28029.0
+ingest_requests_total{status="503"} 24.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-kq6p9
+ingest_requests_total{status="202"} 33248.0
+ingest_requests_total{status="503"} 19.0
+ingest_nats_connected 1.0
+--- ingest-55b74645df-zrg9t
+ingest_requests_total{status="202"} 10466.0
+ingest_nats_connected 1.0
+
+
+# ============================================================
+# real-503 log probe -- the strings, not the number
+# at: 2026-12-12T07:31:17Z
+# ============================================================
+0
+
+
+# ============================================================
+# sim-car restarts during the outage (must stay 0)
+# at: 2026-12-12T07:31:18Z
+# ============================================================
+total sim-car restarts: 0
